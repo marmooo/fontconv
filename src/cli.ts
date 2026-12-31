@@ -56,11 +56,25 @@ const outPath = program.args[1];
 const options = program.opts<Options>();
 
 async function main() {
-  const inFormat = extname(inPath);
-  const inFont = (inFormat === ".svg")
-    ? Deno.readTextFileSync(inPath)
-    : Deno.readFileSync(inPath);
-  const outFormat = extname(outPath);
+  // Refuse in-place conversion: a successful subset would
+  // irreversibly destroy the input (symlinks included).
+  try {
+    const [a, b] = [Deno.statSync(inPath), Deno.statSync(outPath)];
+    if (a.dev === b.dev && a.ino === b.ino && a.ino !== null) {
+      throw new Error("input and output are the same file");
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("same file")) {
+      throw error;
+    }
+    // output may not exist yet; input errors surface on read
+  }
+  const inBytes = Deno.readFileSync(inPath);
+  const isSvg = /^\s*(<\?xml|<svg|<!DOCTYPE)/.test(
+    new TextDecoder().decode(inBytes.subarray(0, 4096)),
+  );
+  const inFont = isSvg ? new TextDecoder().decode(inBytes) : inBytes;
+  const outFormat = extname(outPath).toLowerCase();
   const outFont = await convert(inFont, outFormat, options);
   if (outFormat === ".svg") {
     Deno.writeTextFileSync(outPath, outFont as string);
