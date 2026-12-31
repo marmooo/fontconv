@@ -39,5 +39,12 @@ await build({
     Deno.copyFileSync("README.md", "npm/README.md");
     copySync("test", "npm/esm/test");
     copySync("test", "npm/script/test");
+    // Tests run in the dnt build, but fixtures must not ship:
+    // they bloat the published package (soundfont pattern).
+    Deno.writeTextFileSync(
+      "npm/.npmignore",
+      "/esm/test/\n/script/test/\n",
+      { append: true },
+    );
   },
 });
