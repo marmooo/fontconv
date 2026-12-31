@@ -1,6 +1,7 @@
 import { getLigatureMap } from "./ligature.js";
 import { compress, decompress } from "wawoff2";
-import { Font, parse } from "opentype.js";
+import opentype from "opentype.js";
+const { Font, parse } = opentype;
 import { filterGlyphs, font2svgFont, ttf2svgFont } from "@marmooo/ttf2svg";
 import svg2ttf from "svg2ttf";
 import ttf2eot from "ttf2eot";
