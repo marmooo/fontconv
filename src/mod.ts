@@ -72,6 +72,17 @@ interface SfntExtra {
   // Source outlines are CFF: .woff2 keeps CFF then, instead of
   // approximating cubics as glyf quadratics like .ttf must.
   sourceIsCff?: boolean;
+  // Called just before a glyph's outline is encoded: bakes a
+  // variation instance and/or resolves a clone's deferred
+  // source path. Deferring both keeps every selected outline
+  // from being materialized before encoding starts.
+  prepareGlyph?: (glyph: FontGlyph) => void;
+  // Clone glyph -> source glyph whose path it shares.
+  deferredSources?: Map<FontGlyph, FontGlyph>;
+  // Verbatim glyf plan (source records copied, component ids
+  // remapped) when the source is glyf and no variation is
+  // baked; outlines are then never decoded at all.
+  glyfPlan?: GlyfPlan;
 }
 // import ttf2woff2 from "npm:ttf2woff2@5.0.0";
 // import * as fonteditor from "npm:fonteditor-core@2.3.3"; // glyph names are lost
@@ -744,7 +755,7 @@ async function convertFormat(
 function prepareBinary(
   font: FontObject,
   buffer: Uint8Array | undefined,
-  _format: string,
+  format: string,
   options: Options,
 ): { tempFont: FontObject; extra: SfntExtra } {
   // Dedupe the selection (repeated text/code, alias codepoints
@@ -766,18 +777,65 @@ function prepareBinary(
       `No glyphs found for the given options: ${JSON.stringify(options)}`,
     );
   }
-  const { entries, variantGlyphs } = ivdVariantGlyphs(
+  const { entries, variantGlyphs, sources } = ivdVariantGlyphs(
     font,
     buffer,
     glyphs,
     options,
   );
   const color = colorGlyphs(font, buffer, glyphs, options);
+  for (const [clone, source] of color.sources) sources.set(clone, source);
+  // Verbatim glyf: when the output keeps glyf outlines and the
+  // source records are well-formed, copy them instead of
+  // decoding every outline to points/commands and re-encoding.
+  // Composite components join the subset as extra glyphs (as
+  // in fonttools subsetting) instead of being flattened.
+  const sourceIsCff = buffer ? isOTF(buffer) : "cff" in font.tables;
+  const glyfFormat = format === ".ttf" || format === ".woff" ||
+    format === ".eot" || (format === ".woff2" && !sourceIsCff);
+  let glyfPlan: GlyfPlan | undefined;
+  const componentGlyphs: FontGlyph[] = [];
+  if (glyfFormat && buffer && !options.variation) {
+    const roots = [
+      0,
+      ...glyphs.map((g) => g.index!),
+      ...variantGlyphs.map((g) => g.sourceGlyphIndex!),
+      ...color.clones.map((g) => g.sourceGlyphIndex!),
+    ];
+    // Ligature component glyphs are prepended by createFont;
+    // their records must be in the plan too.
+    if (!options.removeLigatures) {
+      const selectedIds = new Set(roots);
+      for (const ligature of parseLigatures(font)) {
+        if (
+          selectedIds.has(ligature.by) && ligature.sub.length >= 2 &&
+          ligature.name.length >= 2
+        ) {
+          roots.push(...ligature.sub);
+        }
+      }
+    }
+    const plan = planVerbatimGlyf(buffer, roots);
+    if (plan) {
+      glyfPlan = plan;
+      for (const id of plan.componentIds) {
+        const source = font.glyphs.get(id);
+        if (source) componentGlyphs.push(cloneGlyph(source, id, sources));
+      }
+      // A component glyph that cannot be materialized would
+      // leave a dangling component reference; fall back to
+      // outline encoding for the whole font.
+      if (componentGlyphs.length !== plan.componentIds.length) {
+        glyfPlan = undefined;
+        componentGlyphs.length = 0;
+      }
+    }
+  }
   const { font: tempFont, glyphOrder } = createFont(
     font,
     glyphs,
     options,
-    [...variantGlyphs, ...color.clones],
+    [...variantGlyphs, ...color.clones, ...componentGlyphs],
   );
   // Source glyph id -> written glyph id. Selected glyphs win
   // over clones of the same source glyph.
@@ -789,7 +847,7 @@ function prepareBinary(
     }
   });
   const prepended = glyphOrder.length - glyphs.length -
-    variantGlyphs.length - color.clones.length;
+    variantGlyphs.length - color.clones.length - componentGlyphs.length;
   const ivd = entries.map((entry) => ({
     base: entry.base,
     vs: entry.vs,
@@ -808,7 +866,20 @@ function prepareBinary(
       preserve: preservedTables(font, buffer, glyphOrder, options),
       sourceBuffer: buffer,
       variationBaked: options.variation !== undefined,
-      sourceIsCff: buffer ? isOTF(buffer) : "cff" in font.tables,
+      sourceIsCff,
+      deferredSources: sources,
+      glyfPlan,
+      prepareGlyph: (glyph) => {
+        const source = sources.get(glyph);
+        if (source) {
+          bakeVariation(font, source, options);
+          glyph.path = source.path;
+          glyph.advanceWidth = source.advanceWidth;
+          glyph.leftSideBearing = source.leftSideBearing;
+        } else {
+          bakeVariation(font, glyph, options);
+        }
+      },
     },
   };
 }
@@ -845,7 +916,6 @@ function nameValue(font: FontObject, field: string): string | undefined {
 function createTemporaryFont(
   font: FontObject,
   glyphs: FontGlyph[],
-  options: Options = {},
 ): FontObject {
   const notdefGlyph = font.glyphs.get(0);
   notdefGlyph.name = ".notdef";
@@ -861,19 +931,43 @@ function createTemporaryFont(
     if (glyph.sourceGlyphIndex === undefined) {
       glyph.sourceGlyphIndex = glyph.index;
     }
-    bakeVariation(font, glyph, options);
   });
   notdefGlyph.sourceGlyphIndex ??= 0;
-  bakeVariation(font, notdefGlyph, options);
 
-  const tmpFont = new Font({
-    familyName: nameValue(font, "fontFamily") ?? "",
-    styleName: nameValue(font, "fontSubfamily") ?? "Regular",
-    unitsPerEm: font.unitsPerEm,
-    ascender: font.ascender,
-    descender: font.descender,
-    glyphs: [notdefGlyph, ...glyphs],
-  });
+  // opentype.js GlyphSet touches glyph.path for every glyph
+  // (to set unitsPerEm), which decodes every selected outline
+  // at once and keeps them all alive: the main memory peak of
+  // a large subset. Park a placeholder path on each glyph for
+  // the constructor, then restore the lazy loader; encoding
+  // resolves (and evicts) one outline at a time. Variation
+  // baking is likewise deferred to encoding (prepareGlyph).
+  const allGlyphs = [notdefGlyph, ...glyphs];
+  const saved = new Map<FontGlyph, PropertyDescriptor>();
+  for (const glyph of allGlyphs) {
+    const descriptor = Object.getOwnPropertyDescriptor(glyph, "path");
+    if (!descriptor || saved.has(glyph)) continue;
+    saved.set(glyph, descriptor);
+    Object.defineProperty(glyph, "path", {
+      configurable: true,
+      enumerable: descriptor.enumerable,
+      value: { commands: [], unitsPerEm: font.unitsPerEm },
+    });
+  }
+  let tmpFont: FontObject;
+  try {
+    tmpFont = new Font({
+      familyName: nameValue(font, "fontFamily") ?? "",
+      styleName: nameValue(font, "fontSubfamily") ?? "Regular",
+      unitsPerEm: font.unitsPerEm,
+      ascender: font.ascender,
+      descender: font.descender,
+      glyphs: allGlyphs,
+    });
+  } finally {
+    for (const [glyph, descriptor] of saved) {
+      Object.defineProperty(glyph, "path", descriptor);
+    }
+  }
   tmpFont.names = font.names;
   return tmpFont;
 }
@@ -881,7 +975,6 @@ function createTemporaryFont(
 function createLigaturesFont(
   font: FontObject,
   glyphs: FontGlyph[],
-  options: Options = {},
   variantGlyphs: FontGlyph[] = [],
 ): { font: FontObject; glyphOrder: FontGlyph[] } {
   // All sequences per target glyph: getLigatureMap(font, "by")
@@ -921,7 +1014,7 @@ function createLigaturesFont(
     }
   }
   const newGlyphs = [...ligatureGlyphs, ...glyphs, ...variantGlyphs];
-  const tmpFont = createTemporaryFont(font, newGlyphs, options);
+  const tmpFont = createTemporaryFont(font, newGlyphs);
   const newId = new Map<number, number>();
   newGlyphs.forEach((glyph, index) => {
     const source = glyph.sourceGlyphIndex ?? glyph.index;
@@ -966,11 +1059,11 @@ function createFont(
     // for CJK subsets with no ligatures at all.
     const glyphOrder = [...glyphs, ...variantGlyphs];
     return {
-      font: createTemporaryFont(font, glyphOrder, options),
+      font: createTemporaryFont(font, glyphOrder),
       glyphOrder,
     };
   }
-  return createLigaturesFont(font, glyphs, options, variantGlyphs);
+  return createLigaturesFont(font, glyphs, variantGlyphs);
 }
 
 // --- ttf2svg 0.3.0 features -------------------------------------
@@ -1111,29 +1204,54 @@ function bakeVariation(
 // base codepoint to the base glyph).
 type IvdVariantEntry = IvdEntry & { variantIndex?: number };
 
+// Extra glyph (IVD variant / COLR layer / composite component)
+// sharing a source glyph's outline. The path is NOT resolved
+// here: source.path would decode the outline immediately, and
+// thousands of variant clones materialized every outline
+// before encoding started. prepareGlyph resolves it just
+// before that glyph is encoded (and bakes any variation).
+function cloneGlyph(
+  source: FontGlyph,
+  sourceId: number,
+  sources: Map<FontGlyph, FontGlyph>,
+): FontGlyph {
+  const clone = new Glyph({
+    name: typeof source.name === "string" ? source.name : "",
+    advanceWidth: source.advanceWidth,
+  });
+  clone.sourceGlyphIndex = sourceId;
+  clone.leftSideBearing = source.leftSideBearing;
+  sources.set(clone, source);
+  return clone;
+}
+
 function ivdVariantGlyphs(
   font: FontObject,
   buffer: Uint8Array | undefined,
   glyphs: FontGlyph[],
   options: Options,
-): { entries: IvdVariantEntry[]; variantGlyphs: FontGlyph[] } {
-  if (!buffer || options.removeIvd) return { entries: [], variantGlyphs: [] };
+): {
+  entries: IvdVariantEntry[];
+  variantGlyphs: FontGlyph[];
+  sources: Map<FontGlyph, FontGlyph>;
+} {
+  const sources = new Map<FontGlyph, FontGlyph>();
+  if (!buffer || options.removeIvd) {
+    return { entries: [], variantGlyphs: [], sources };
+  }
   let cmap14;
   try {
     cmap14 = parseCmap14(buffer);
   } catch {
-    return { entries: [], variantGlyphs: [] };
+    return { entries: [], variantGlyphs: [], sources };
   }
   // Every codepoint mapping to a selected glyph, not just
   // glyph.unicode: an IVD base may be the alias codepoint.
-  const selectedIds = new Set(glyphs.map((g) => g.index));
+  // glyph.unicodes carries all of them (opentype.js fills it
+  // from the cmap), so the whole cmap need not be scanned.
   const selected = new Set<number>();
-  for (
-    const [cp, gid] of Object.entries(font.encoding.cmap.glyphIndexMap)
-  ) {
-    if (selectedIds.has(gid)) selected.add(Number(cp));
-  }
   for (const glyph of glyphs) {
+    for (const cp of glyph.unicodes ?? []) selected.add(cp);
     if (glyph.unicode != null) selected.add(glyph.unicode);
   }
   const isVs = (vs: number) =>
@@ -1141,7 +1259,8 @@ function ivdVariantGlyphs(
   const entries: IvdVariantEntry[] = [];
   const variantGlyphs: FontGlyph[] = [];
   const indexByGlyphID = new Map<number, number>();
-  const numGlyphs = Object.keys(font.glyphs.glyphs).length;
+  const numGlyphs = font.glyphs.length ??
+    Object.keys(font.glyphs.glyphs).length;
   for (const [vs, { defaultRanges, nonDefault }] of cmap14) {
     if (!isVs(vs)) continue;
     for (const [base, glyphID] of nonDefault) {
@@ -1150,16 +1269,8 @@ function ivdVariantGlyphs(
       if (!indexByGlyphID.has(glyphID)) {
         const source = font.glyphs.get(glyphID);
         if (!source) continue;
-        bakeVariation(font, source, options);
         indexByGlyphID.set(glyphID, variantGlyphs.length);
-        const clone = new Glyph({
-          name: typeof source.name === "string" ? source.name : "",
-          advanceWidth: source.advanceWidth,
-          path: source.path,
-        });
-        clone.sourceGlyphIndex = glyphID;
-        clone.leftSideBearing = source.leftSideBearing;
-        variantGlyphs.push(clone);
+        variantGlyphs.push(cloneGlyph(source, glyphID, sources));
       }
       entries.push({
         base,
@@ -1179,7 +1290,7 @@ function ivdVariantGlyphs(
     }
   }
   entries.sort((a, b) => a.base - b.base || a.vs - b.vs);
-  return { entries, variantGlyphs };
+  return { entries, variantGlyphs, sources };
 }
 
 // --- sfnt table injection (cmap14 / COLR / CPAL / glyf) -------
@@ -1194,11 +1305,35 @@ function ivdVariantGlyphs(
 // extra glyphs so every referenced id exists.
 
 function checksum(bytes: Uint8Array): number {
+  // Word-at-a-time: this runs over every table of a rebuilt
+  // sfnt, tens of megabytes for a large font, and the byte
+  // loop was ~5% of a 10k-glyph subset conversion.
   let sum = 0;
-  for (let i = 0; i < bytes.length; i += 4) {
+  const words = bytes.length >> 2;
+  if (bytes.byteOffset % 4 === 0) {
+    const view = new Uint32Array(bytes.buffer, bytes.byteOffset, words);
+    for (let i = 0; i < words; i++) {
+      const w = view[i];
+      // Little-endian host word -> big-endian table word.
+      sum = (sum +
+        (((w & 0xff) << 24) | ((w & 0xff00) << 8) |
+          ((w >>> 8) & 0xff00) | (w >>> 24))) >>> 0;
+    }
+  } else {
+    const view = new DataView(
+      bytes.buffer,
+      bytes.byteOffset,
+      bytes.byteLength,
+    );
+    for (let i = 0; i < words; i++) {
+      sum = (sum + view.getUint32(i * 4, false)) >>> 0;
+    }
+  }
+  const tail = words * 4;
+  if (tail < bytes.length) {
     let word = 0;
     for (let j = 0; j < 4; j++) {
-      word = (word << 8) | (bytes[i + j] ?? 0);
+      word = (word << 8) | (bytes[tail + j] ?? 0);
     }
     sum = (sum + word) >>> 0;
   }
@@ -1292,6 +1427,11 @@ function rebuildSfnt(
   ov.setUint16(10, numTables * 16 - pow2 * 16, false);
   let pos = 12 + tables.length * 16;
   let headPos: number | undefined;
+  // Whole-font checksum accumulated from the header, directory
+  // and per-table checksums (padding is zero), instead of a
+  // second checksum pass over the assembled font.
+  let totalChecksum = (ov.getUint32(0, false) + ov.getUint32(4, false) +
+    ov.getUint32(8, false)) >>> 0;
   tables.forEach((table, i) => {
     let bytes = table.bytes;
     if (table.tag === "head") {
@@ -1303,14 +1443,17 @@ function rebuildSfnt(
     }
     const o = 12 + i * 16;
     for (let j = 0; j < 4; j++) out[o + j] = table.tag.charCodeAt(j);
-    ov.setUint32(o + 4, checksum(bytes), false);
+    const tableChecksum = checksum(bytes);
+    ov.setUint32(o + 4, tableChecksum, false);
     ov.setUint32(o + 8, pos, false);
     ov.setUint32(o + 12, bytes.length, false);
+    totalChecksum = (totalChecksum + ov.getUint32(o, false) +
+      tableChecksum + pos + bytes.length + tableChecksum) >>> 0;
     out.set(bytes, pos);
     pos += align4(bytes.length);
   });
   if (headPos !== undefined) {
-    ov.setUint32(headPos + 8, (0xB1B0AFBA - checksum(out)) >>> 0, false);
+    ov.setUint32(headPos + 8, (0xB1B0AFBA - totalChecksum) >>> 0, false);
   }
   return out;
 }
@@ -2417,8 +2560,13 @@ function colorGlyphs(
   buffer: Uint8Array | undefined,
   glyphs: FontGlyph[],
   options: Options,
-): { clones: FontGlyph[]; build: ColrBuild | null } {
-  if (options.removeColor) return { clones: [], build: null };
+): {
+  clones: FontGlyph[];
+  build: ColrBuild | null;
+  sources: Map<FontGlyph, FontGlyph>;
+} {
+  const sources = new Map<FontGlyph, FontGlyph>();
+  if (options.removeColor) return { clones: [], build: null, sources };
   const selectedIds = glyphs.map((glyph) => glyph.index)
     .filter((id): id is number => id !== undefined);
   const selected = new Set(selectedIds);
@@ -2436,7 +2584,7 @@ function colorGlyphs(
     const baseIds = new Set(selectedIds.filter((id) => records.has(id)));
     if (baseIds.size === 0) {
       validatePalette(font, buffer, options.palette);
-      return { clones: [], build: null };
+      return { clones: [], build: null, sources };
     }
     needed = new Set();
     for (const id of baseIds) {
@@ -2452,24 +2600,16 @@ function colorGlyphs(
       buildColrTablesFromFont(font, baseIds, idMap, options.palette);
   } else {
     validatePalette(font, buffer, options.palette);
-    return { clones: [], build: null };
+    return { clones: [], build: null, sources };
   }
   const clones: FontGlyph[] = [];
   for (const id of [...needed].sort((a, b) => a - b)) {
     if (id === 0 || selected.has(id)) continue;
     const source = font.glyphs.get(id);
     if (!source) continue;
-    bakeVariation(font, source, options);
-    const clone = new Glyph({
-      name: typeof source.name === "string" ? source.name : "",
-      advanceWidth: source.advanceWidth,
-      path: source.path,
-    });
-    clone.sourceGlyphIndex = id;
-    clone.leftSideBearing = source.leftSideBearing;
-    clones.push(clone);
+    clones.push(cloneGlyph(source, id, sources));
   }
-  return { clones, build };
+  return { clones, build, sources };
 }
 
 // --- CFF -> glyf -------------------------------------------------
@@ -2600,6 +2740,11 @@ interface EncodedGlyph {
   points: number;
   contours?: number;
   bounds?: [number, number, number, number];
+  // Verbatim composite stats for maxp.
+  compositePoints?: number;
+  compositeContours?: number;
+  componentElements?: number;
+  componentDepth?: number;
 }
 
 function encodeGlyph(contours: ContourPoint[][]): EncodedGlyph {
@@ -2782,33 +2927,35 @@ function encodeCharstring(glyph: FontGlyph): {
   let y = 0;
   let bounds: [number, number, number, number] | undefined;
   const extend = (px: number, py: number) => {
-    bounds = bounds
-      ? [
-        Math.min(bounds[0], px),
-        Math.min(bounds[1], py),
-        Math.max(bounds[2], px),
-        Math.max(bounds[3], py),
-      ]
-      : [px, py, px, py];
+    // In place: allocating a fresh bounds array per point was
+    // a measurable GC source on large fonts.
+    if (bounds) {
+      if (px < bounds[0]) bounds[0] = px;
+      if (py < bounds[1]) bounds[1] = py;
+      if (px > bounds[2]) bounds[2] = px;
+      if (py > bounds[3]) bounds[3] = py;
+    } else bounds = [px, py, px, py];
   };
   // Batch consecutive segments under one operator (stack
   // limit 48 operands): one operator byte per segment adds up
   // over a large font.
-  let pending: { operator: number; operands: number[] } | undefined;
+  let pendingOperator = -1;
+  const pendingOperands: number[] = [];
   const flush = () => {
-    if (!pending) return;
-    for (const operand of pending.operands) dictNumber(operand, out);
-    out.push(pending.operator);
-    pending = undefined;
+    if (pendingOperator < 0) return;
+    for (const operand of pendingOperands) dictNumber(operand, out);
+    out.push(pendingOperator);
+    pendingOperator = -1;
+    pendingOperands.length = 0;
   };
-  const batch = (operator: number, operands: number[]) => {
-    if (pending && pending.operator !== operator) flush();
-    pending ??= { operator, operands: [] };
-    pending.operands.push(...operands);
-    if (pending.operands.length >= 48) flush();
+  const batch = (operator: number) => {
+    if (pendingOperator >= 0 && pendingOperator !== operator) flush();
+    pendingOperator = operator;
   };
   const line = (px: number, py: number) => {
-    batch(5, [px - x, py - y]); // rlineto
+    batch(5); // rlineto
+    pendingOperands.push(px - x, py - y);
+    if (pendingOperands.length >= 48) flush();
     x = px;
     y = py;
     extend(px, py);
@@ -2828,14 +2975,16 @@ function encodeCharstring(glyph: FontGlyph): {
     const c1y = Math.round(rawC1y);
     const c2x = Math.round(rawC2x);
     const c2y = Math.round(rawC2y);
-    batch(8, [ // rrcurveto
+    batch(8); // rrcurveto
+    pendingOperands.push(
       c1x - x,
       c1y - y,
       c2x - c1x,
       c2y - c1y,
       px - c2x,
       py - c2y,
-    ]);
+    );
+    if (pendingOperands.length >= 48) flush();
     extend(c1x, c1y);
     extend(c2x, c2y);
     extend(px, py);
@@ -2893,25 +3042,19 @@ function encodeCff(
   const components = extra.variationBaked
     ? null
     : compositeComponentGlyphs(extra.sourceBuffer);
-  const pathUses = new Map<object, number>();
-  for (const glyph of glyphs) {
-    if (glyph.path) {
-      pathUses.set(glyph.path, (pathUses.get(glyph.path) ?? 0) + 1);
-    }
-  }
+  const pathUses = outlineUses(glyphs);
   let bounds: [number, number, number, number] | undefined;
   const charstrings = glyphs.map((glyph) => {
+    extra.prepareGlyph?.(glyph);
     const encoded = encodeCharstring(glyph);
     if (encoded.bounds) {
       glyph.leftSideBearing = Math.round(encoded.bounds[0]);
-      bounds = bounds
-        ? [
-          Math.min(bounds[0], encoded.bounds[0]),
-          Math.min(bounds[1], encoded.bounds[1]),
-          Math.max(bounds[2], encoded.bounds[2]),
-          Math.max(bounds[3], encoded.bounds[3]),
-        ]
-        : encoded.bounds;
+      if (bounds) {
+        bounds[0] = Math.min(bounds[0], encoded.bounds[0]);
+        bounds[1] = Math.min(bounds[1], encoded.bounds[1]);
+        bounds[2] = Math.max(bounds[2], encoded.bounds[2]);
+        bounds[3] = Math.max(bounds[3], encoded.bounds[3]);
+      } else bounds = [...encoded.bounds];
     } else glyph.leftSideBearing ??= 0;
     evictAfterEncode(glyph, pathUses, components, extra);
     return encoded.bytes;
@@ -3033,30 +3176,47 @@ function encodeCff(
   return { cff, bounds };
 }
 
+// How many written glyphs share each source outline, keyed by
+// source glyph id (clones share their source's path). Counted
+// without touching glyph.path: reading it here would decode
+// every outline before encoding any of them.
+function outlineUses(glyphs: FontGlyph[]): Map<number | FontGlyph, number> {
+  const uses = new Map<number | FontGlyph, number>();
+  for (const glyph of glyphs) {
+    const key = glyph.sourceGlyphIndex ?? glyph;
+    uses.set(key, (uses.get(key) ?? 0) + 1);
+  }
+  return uses;
+}
+
 // Evict one glyph's outline caches after encoding it, under
 // the composite rules (see compositeComponentGlyphs). Clones
 // share the source glyph's path object, so commands are
-// cleared only after the last glyph using that path.
+// cleared only after the last glyph using that outline.
 function evictAfterEncode(
   glyph: FontGlyph,
-  pathUses: Map<object, number>,
+  pathUses: Map<number | FontGlyph, number>,
   components: Set<number> | null,
   extra: SfntExtra,
 ): void {
-  if (glyph.path) {
-    const uses = (pathUses.get(glyph.path) ?? 1) - 1;
-    pathUses.set(glyph.path, uses);
-    if (uses <= 0) glyph.path.commands = [];
-  }
+  const key = glyph.sourceGlyphIndex ?? glyph;
+  const uses = (pathUses.get(key) ?? 1) - 1;
+  pathUses.set(key, uses);
+  if (uses > 0) return;
+  if (glyph.path) glyph.path.commands = [];
   const source = glyph.sourceGlyphIndex ?? glyph.index;
   if (
     extra.variationBaked ||
     (components && source !== undefined && !components.has(source))
   ) {
-    glyph.points = undefined;
-    glyph.endPointIndices = undefined;
-    glyph.components = undefined;
-    glyph.instructions = undefined;
+    // A clone's points live on its source glyph.
+    const target = extra.deferredSources?.get(glyph) ?? glyph;
+    for (const g of [glyph, target]) {
+      g.points = undefined;
+      g.endPointIndices = undefined;
+      g.components = undefined;
+      g.instructions = undefined;
+    }
   }
 }
 
@@ -3134,6 +3294,283 @@ function compositeComponentGlyphs(
   }
 }
 
+// --- Verbatim glyf records ------------------------------------
+//
+// A glyf source converted to a glyf format need not decode
+// outlines at all: records are copied, composite component
+// ids remapped to the subset, and hinting instructions
+// stripped (fpgm/prep/cvt are not carried over, as in the
+// outline path). This is exact (no rounding) and avoids the
+// points/commands objects that dominate large-font time and
+// memory. Records are validated structurally first; anything
+// malformed falls back to outline encoding for the whole
+// font, preserving its error behaviour on crafted input.
+
+interface GlyfRecord {
+  start: number; // offset in the glyf table
+  length: number; // data length, excluding loca padding
+  bounds?: [number, number, number, number];
+  points: number; // simple glyph points (0 for composite/empty)
+  contours: number;
+  components: { gid: number; offset: number; flags: number }[];
+  instructionOffset: number; // in-record, -1 when none
+  instructionLength: number;
+  compositePoints: number;
+  compositeContours: number;
+  componentDepth: number;
+}
+
+interface GlyfPlan {
+  glyf: Uint8Array;
+  records: Map<number, GlyfRecord>;
+  // Component glyph ids not already selected, in discovery
+  // order; they join the subset as extra glyphs.
+  componentIds: number[];
+}
+
+function planVerbatimGlyf(
+  buffer: Uint8Array,
+  roots: number[],
+): GlyfPlan | null {
+  const magic = String.fromCharCode(...buffer.subarray(0, 4));
+  if (magic === "OTTO" || magic === "wOFF" || magic === "wOF2") return null;
+  const head = extractTable(buffer, "head");
+  const maxp = extractTable(buffer, "maxp");
+  const loca = extractTable(buffer, "loca");
+  const glyf = extractTable(buffer, "glyf");
+  if (
+    !head || head.length < 54 || !maxp || maxp.length < 6 || !loca ||
+    !glyf
+  ) {
+    return null;
+  }
+  const numGlyphs = new DataView(maxp.buffer, maxp.byteOffset, maxp.byteLength)
+    .getUint16(4, false);
+  if (numGlyphs === 0) return null;
+  const longLoca = new DataView(head.buffer, head.byteOffset, head.byteLength)
+    .getInt16(50, false) !== 0;
+  if (loca.length < (numGlyphs + 1) * (longLoca ? 4 : 2)) return null;
+  const locaView = new DataView(loca.buffer, loca.byteOffset, loca.byteLength);
+  const offsets = new Uint32Array(numGlyphs + 1);
+  for (let i = 0; i <= numGlyphs; i++) {
+    offsets[i] = longLoca
+      ? locaView.getUint32(i * 4, false)
+      : locaView.getUint16(i * 2, false) * 2;
+    if (offsets[i] > glyf.length) return null;
+    if (i > 0 && offsets[i] < offsets[i - 1]) return null;
+  }
+  const view = new DataView(glyf.buffer, glyf.byteOffset, glyf.byteLength);
+  const records = new Map<number, GlyfRecord>();
+  const visiting = new Set<number>();
+
+  const parseRecord = (gid: number): GlyfRecord | null => {
+    const cached = records.get(gid);
+    if (cached) return cached;
+    if (gid < 0 || gid >= numGlyphs || visiting.has(gid)) return null;
+    const start = offsets[gid];
+    const span = offsets[gid + 1] - start;
+    const empty: GlyfRecord = {
+      start,
+      length: 0,
+      points: 0,
+      contours: 0,
+      components: [],
+      instructionOffset: -1,
+      instructionLength: 0,
+      compositePoints: 0,
+      compositeContours: 0,
+      componentDepth: 0,
+    };
+    if (span === 0) {
+      records.set(gid, empty);
+      return empty;
+    }
+    if (span < 10) return null;
+    const numContours = view.getInt16(start, false);
+    const bounds: [number, number, number, number] = [
+      view.getInt16(start + 2, false),
+      view.getInt16(start + 4, false),
+      view.getInt16(start + 6, false),
+      view.getInt16(start + 8, false),
+    ];
+    if (bounds[0] > bounds[2] || bounds[1] > bounds[3]) return null;
+    const record: GlyfRecord = { ...empty, bounds };
+    visiting.add(gid);
+    try {
+      if (numContours > 0) {
+        // Simple glyph: end points, instructions, flag/point
+        // data. The flag scan validates the exact data length
+        // without building point objects.
+        const endPtsOffset = start + 10;
+        if (10 + numContours * 2 + 2 > span) return null;
+        let points = 0;
+        for (let i = 0; i < numContours; i++) {
+          const end = view.getUint16(endPtsOffset + i * 2, false) + 1;
+          if (end <= points) return null;
+          points = end;
+        }
+        const instructionOffset = 10 + numContours * 2;
+        const instructionLength = view.getUint16(
+          start + instructionOffset,
+          false,
+        );
+        let pos = instructionOffset + 2 + instructionLength;
+        if (pos > span) return null;
+        let remaining = points;
+        let xBytes = 0;
+        let yBytes = 0;
+        while (remaining > 0) {
+          if (pos >= span) return null;
+          const flag = glyf[start + pos++];
+          if (flag & 0x80) return null; // reserved bit (0x40 is overlap)
+          let repeat = 1;
+          if (flag & 0x08) {
+            if (pos >= span) return null;
+            repeat += glyf[start + pos++];
+          }
+          if (repeat > remaining) return null;
+          remaining -= repeat;
+          if (flag & 0x02) xBytes += repeat;
+          else if (!(flag & 0x10)) xBytes += repeat * 2;
+          if (flag & 0x04) yBytes += repeat;
+          else if (!(flag & 0x20)) yBytes += repeat * 2;
+        }
+        pos += xBytes + yBytes;
+        if (pos > span || span - pos >= 4) return null;
+        record.length = pos;
+        record.points = points;
+        record.contours = numContours;
+        if (instructionLength > 0) {
+          record.instructionOffset = instructionOffset;
+          record.instructionLength = instructionLength;
+        }
+      } else if (numContours === -1) {
+        let pos = 10;
+        let hasInstructions = false;
+        for (;;) {
+          if (pos + 4 > span) return null;
+          const flags = view.getUint16(start + pos, false);
+          const componentGid = view.getUint16(start + pos + 2, false);
+          if (flags & ~0x1fef) return null; // reserved bits
+          if (componentGid >= numGlyphs) return null;
+          record.components.push({ gid: componentGid, offset: pos, flags });
+          if (flags & 0x0100) hasInstructions = true;
+          pos += 4 + (flags & 0x0001 ? 4 : 2);
+          if (flags & 0x0008) pos += 2;
+          else if (flags & 0x0040) pos += 4;
+          else if (flags & 0x0080) pos += 8;
+          if (pos > span) return null;
+          if (!(flags & 0x0020)) break;
+        }
+        if (hasInstructions) {
+          if (pos + 2 > span) return null;
+          const instructionLength = view.getUint16(start + pos, false);
+          record.instructionOffset = pos;
+          record.instructionLength = instructionLength;
+          pos += 2 + instructionLength;
+          if (pos > span) return null;
+        }
+        if (span - pos >= 4) return null;
+        record.length = pos;
+        for (const component of record.components) {
+          const sub = parseRecord(component.gid);
+          if (!sub) return null;
+          record.compositePoints += sub.points + sub.compositePoints;
+          record.compositeContours += sub.contours + sub.compositeContours;
+          record.componentDepth = Math.max(
+            record.componentDepth,
+            sub.componentDepth + 1,
+          );
+        }
+        if (
+          record.compositePoints > 0xffff ||
+          record.compositeContours > 0xffff
+        ) {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } finally {
+      visiting.delete(gid);
+    }
+    records.set(gid, record);
+    return record;
+  };
+
+  const rootSet = new Set(roots);
+  const componentIds: number[] = [];
+  const seen = new Set<number>();
+  const queue = [...roots];
+  while (queue.length > 0) {
+    const gid = queue.pop()!;
+    if (seen.has(gid)) continue;
+    seen.add(gid);
+    const record = parseRecord(gid);
+    if (!record) return null;
+    if (!rootSet.has(gid)) componentIds.push(gid);
+    for (const component of record.components) queue.push(component.gid);
+  }
+  return { glyf, records, componentIds };
+}
+
+// Copy one source record for the subset: instructions removed,
+// component ids remapped through idMap.
+function verbatimGlyphBytes(
+  plan: GlyfPlan,
+  record: GlyfRecord,
+  idMap: Map<number, number>,
+): Uint8Array {
+  if (record.length === 0) return new Uint8Array(0);
+  const source = plan.glyf.subarray(
+    record.start,
+    record.start + record.length,
+  );
+  const strip = record.instructionLength > 0;
+  if (!strip && record.components.length === 0) {
+    // View into the source buffer; the glyf table assembly is
+    // the one copy.
+    return source;
+  }
+  const out = new Uint8Array(
+    record.length - (strip
+      ? record.instructionLength +
+        (record.components.length > 0 ? 2 : 0)
+      : 0),
+  );
+  if (strip) {
+    out.set(source.subarray(0, record.instructionOffset), 0);
+    // Simple glyphs keep a zero instructionLength field;
+    // composite instructions are a trailing field, dropped.
+    const tail = record.instructionOffset + 2 +
+      record.instructionLength;
+    const tailOffset = record.components.length > 0
+      ? record.instructionOffset
+      : record.instructionOffset + 2;
+    out.set(source.subarray(tail), tailOffset);
+  } else {
+    out.set(source, 0);
+  }
+  const view = new DataView(out.buffer);
+  for (const component of record.components) {
+    const mapped = idMap.get(component.gid);
+    if (mapped === undefined) {
+      throw new Error(
+        `Composite component glyph ${component.gid} is not in the subset`,
+      );
+    }
+    view.setUint16(component.offset + 2, mapped, false);
+    if (strip) {
+      view.setUint16(
+        component.offset,
+        component.flags & ~0x0100,
+        false,
+      );
+    }
+  }
+  return out;
+}
+
 // Encode glyf/loca/maxp/head/post for the subset font,
 // evicting each glyph's outline caches as soon as it is
 // encoded (see sfntBinary). Clones share the source glyph's
@@ -3151,24 +3588,67 @@ function encodeGlyf(
 } {
   const glyphNames = extra.glyphNames;
   const glyphs = glyphsInWriterOrder(font);
-  const components = extra.variationBaked
-    ? null
-    : compositeComponentGlyphs(extra.sourceBuffer);
-  const pathUses = new Map<object, number>();
-  for (const glyph of glyphs) {
-    if (glyph.path) {
-      pathUses.set(glyph.path, (pathUses.get(glyph.path) ?? 0) + 1);
-    }
+  let encoded: EncodedGlyph[];
+  if (
+    extra.glyfPlan &&
+    glyphs.some((glyph) => {
+      const source = glyph.sourceGlyphIndex ?? glyph.index;
+      return source === undefined || !extra.glyfPlan!.records.has(source);
+    })
+  ) {
+    // A glyph joined after planning (should not happen);
+    // outline encoding handles every glyph in the font.
+    extra.glyfPlan = undefined;
   }
-  const encoded = glyphs.map((glyph) => {
-    const result = encodeGlyph(glyphContours(glyph));
-    // hmtx lsb must match the encoded outline (a baked
-    // variation instance shifts xMin; clones may have no lsb).
-    if (result.bounds) glyph.leftSideBearing = result.bounds[0];
-    else glyph.leftSideBearing ??= 0;
-    evictAfterEncode(glyph, pathUses, components, extra);
-    return result;
-  });
+  if (extra.glyfPlan) {
+    const plan = extra.glyfPlan;
+    const idMap = new Map<number, number>();
+    glyphs.forEach((glyph, i) => {
+      const source = glyph.sourceGlyphIndex ?? glyph.index;
+      if (source !== undefined && !idMap.has(source)) {
+        idMap.set(source, i);
+      }
+    });
+    encoded = glyphs.map((glyph) => {
+      const source = glyph.sourceGlyphIndex ?? glyph.index;
+      const record = source === undefined
+        ? undefined
+        : plan.records.get(source);
+      if (!record) {
+        throw new Error(`No glyf record for glyph ${source}`);
+      }
+      // hmtx lsb is the source bearing, preserved as-is.
+      glyph.leftSideBearing ??= record.bounds?.[0] ?? 0;
+      // The writer must not decode outlines we never loaded:
+      // it only needs empty commands for its discarded CFF.
+      glyph.path = { commands: [] } as unknown as FontGlyph["path"];
+      return {
+        bytes: verbatimGlyphBytes(plan, record, idMap),
+        points: record.points,
+        contours: record.contours,
+        bounds: record.bounds,
+        compositePoints: record.compositePoints,
+        compositeContours: record.compositeContours,
+        componentElements: record.components.length,
+        componentDepth: record.componentDepth,
+      };
+    });
+  } else {
+    const components = extra.variationBaked
+      ? null
+      : compositeComponentGlyphs(extra.sourceBuffer);
+    const pathUses = outlineUses(glyphs);
+    encoded = glyphs.map((glyph) => {
+      extra.prepareGlyph?.(glyph);
+      const result = encodeGlyph(glyphContours(glyph));
+      // hmtx lsb must match the encoded outline (a baked
+      // variation instance shifts xMin; clones may have no lsb).
+      if (result.bounds) glyph.leftSideBearing = result.bounds[0];
+      else glyph.leftSideBearing ??= 0;
+      evictAfterEncode(glyph, pathUses, components, extra);
+      return result;
+    });
+  }
   const align4 = (n: number) => (n + 3) & ~3;
   const loca = new Uint8Array((glyphs.length + 1) * 4);
   const locaView = new DataView(loca.buffer);
@@ -3196,32 +3676,47 @@ function encodeGlyf(
     encoded.reduce((m, g) => Math.max(m, g.contours ?? 0), 0),
     false,
   );
-  maxpView.setUint16(14, 2, false); // maxZones
+  maxpView.setUint16(
+    10,
+    encoded.reduce((m, g) => Math.max(m, g.compositePoints ?? 0), 0),
+    false,
+  );
+  maxpView.setUint16(
+    12,
+    encoded.reduce((m, g) => Math.max(m, g.compositeContours ?? 0), 0),
+    false,
+  );
+  // Instructions are stripped in both paths: no twilight zone,
+  // storage, function definitions or stack.
+  maxpView.setUint16(14, 1, false); // maxZones
+  maxpView.setUint16(
+    28,
+    encoded.reduce((m, g) => Math.max(m, g.componentElements ?? 0), 0),
+    false,
+  );
+  maxpView.setUint16(
+    30,
+    encoded.reduce((m, g) => Math.max(m, g.componentDepth ?? 0), 0),
+    false,
+  );
   const head = extra.preserve?.head?.slice() ?? buildHead(font);
   const headView = new DataView(head.buffer, head.byteOffset, head.byteLength);
   headView.setUint16(18, font.unitsPerEm, false);
-  const bounds = encoded.filter((g) => g.bounds).map((g) => g.bounds!);
-  if (bounds.length) {
-    headView.setInt16(
-      36,
-      bounds.reduce((m, b) => Math.min(m, b[0]), Infinity),
-      false,
-    );
-    headView.setInt16(
-      38,
-      bounds.reduce((m, b) => Math.min(m, b[1]), Infinity),
-      false,
-    );
-    headView.setInt16(
-      40,
-      bounds.reduce((m, b) => Math.max(m, b[2]), -Infinity),
-      false,
-    );
-    headView.setInt16(
-      42,
-      bounds.reduce((m, b) => Math.max(m, b[3]), -Infinity),
-      false,
-    );
+  let bounds: [number, number, number, number] | undefined;
+  for (const glyph of encoded) {
+    if (!glyph.bounds) continue;
+    if (bounds) {
+      bounds[0] = Math.min(bounds[0], glyph.bounds[0]);
+      bounds[1] = Math.min(bounds[1], glyph.bounds[1]);
+      bounds[2] = Math.max(bounds[2], glyph.bounds[2]);
+      bounds[3] = Math.max(bounds[3], glyph.bounds[3]);
+    } else bounds = [...glyph.bounds];
+  }
+  if (bounds) {
+    headView.setInt16(36, bounds[0], false);
+    headView.setInt16(38, bounds[1], false);
+    headView.setInt16(40, bounds[2], false);
+    headView.setInt16(42, bounds[3], false);
   }
   headView.setInt16(50, 1, false); // indexToLocFormat: long
   headView.setInt16(52, 0, false); // glyphDataFormat

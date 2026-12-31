@@ -93,21 +93,28 @@ export function parseLigatures(font: FontObject): Ligature[] {
 function* scanLigatures(font: FontObject): Generator<Ligature> {
   const gsub = font.tables.gsub;
   if (!gsub) return;
-  const glyphIndexMap = font.tables.cmap.glyphIndexMap;
-  const reverseGlyphIndexMap: ReverseGlyphIndexMap = {};
-  Object.keys(glyphIndexMap).forEach((codePoint) => {
-    const value = glyphIndexMap[codePoint];
-    reverseGlyphIndexMap[value] = codePoint;
-  });
+  // Only ligature subtables matter; building the reverse cmap
+  // (one entry per codepoint) for a font whose GSUB has none
+  // is wasted work on every conversion.
+  const subtables: GsubSubtable[] = [];
   for (const lookup of gsub.lookups) {
     for (const subtable of lookup.subtables) {
-      const coverage = subtable.coverage;
-      if (!coverage) continue;
-      if (coverage.format === 1) {
-        yield* parseCoverageFormat1(subtable, reverseGlyphIndexMap);
-      } else {
-        yield* parseCoverageFormat2(subtable, reverseGlyphIndexMap);
+      if (subtable.coverage && subtable.ligatureSets) {
+        subtables.push(subtable);
       }
+    }
+  }
+  if (subtables.length === 0) return;
+  const glyphIndexMap = font.tables.cmap.glyphIndexMap;
+  const reverseGlyphIndexMap: ReverseGlyphIndexMap = {};
+  for (const codePoint in glyphIndexMap) {
+    reverseGlyphIndexMap[glyphIndexMap[codePoint]] = codePoint;
+  }
+  for (const subtable of subtables) {
+    if (subtable.coverage!.format === 1) {
+      yield* parseCoverageFormat1(subtable, reverseGlyphIndexMap);
+    } else {
+      yield* parseCoverageFormat2(subtable, reverseGlyphIndexMap);
     }
   }
 }

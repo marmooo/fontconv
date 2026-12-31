@@ -1255,7 +1255,7 @@ Deno.test("Audit fixes: IVD default UVS kept", async () => {
   assert(defaults > 0, "default UVS ranges preserved");
 });
 
-// --- Audit v8: COLR rebuild, metadata, CLI streams, fuzz -----
+// --- Audit v8/v9: COLR rebuild, metadata, CLI, fuzz -----
 
 function tableBytes(bytes: Uint8Array, tag: string): Uint8Array | undefined {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -1471,96 +1471,130 @@ Deno.test("Metadata tables preserved (OS/2, name, head, hhea, post)", async () =
   assert(bold.tables.os2!.fsSelection & 0x0020);
 });
 
-type DenoCommandStdinCtor = new (
-  command: string,
-  options: { args: string[]; stdin: string; stdout: string; stderr: string },
-) => {
-  spawn(): {
-    stdin: { getWriter(): WritableStreamDefaultWriter<Uint8Array> };
-    output(): Promise<{
-      success: boolean;
-      code: number;
-      stdout: Uint8Array;
-      stderr: Uint8Array;
-    }>;
-  };
-};
-
-async function runCliStdin(
-  args: string[],
-  stdin: Uint8Array,
-): Promise<{ success: boolean; stdout: Uint8Array; stderr: string }> {
-  const Command = DenoCommand as unknown as DenoCommandStdinCtor;
-  const child = new Command(Deno.execPath(), {
-    args: ["run", "-A", "--min-dep-age", "0", "src/cli.ts", ...args],
-    stdin: "piped",
-    stdout: "piped",
-    stderr: "piped",
-  }).spawn();
-  const writer = child.stdin.getWriter();
-  try {
-    await writer.write(stdin);
-    await writer.close();
-  } catch {
-    // The CLI may reject the arguments before reading stdin
-    // (e.g. missing --format); writing then hits a broken pipe.
-  }
-  const { success, stdout, stderr } = await child.output();
-  return { success, stdout, stderr: new TextDecoder().decode(stderr) };
-}
-
-cliTest("CLI stdin/stdout and --format", async () => {
-  const roboto = Deno.readFileSync(ROBOTO);
-  // stdin -> stdout, format from --format.
-  const piped = await runCliStdin(
-    ["--text", "abc", "--format", "woff2", "-", "-"],
-    roboto,
-  );
-  assert(piped.success, piped.stderr);
-  assert(fontconv.isWOFF2(piped.stdout));
-  const font = await fontconv.getFont(piped.stdout);
-  assertEquals(cmapKeys(font), ["97", "98", "99"]);
-  // SVG on stdout is text.
-  const svg = await runCliStdin(
-    ["--text", "a", "--format", ".svg", "-", "-"],
-    roboto,
-  );
-  assert(svg.success, svg.stderr);
-  assert(new TextDecoder().decode(svg.stdout).includes('unicode="a"'));
-  // stdout without --format is a clean error, nothing written.
-  const noFormat = await runCliStdin(["--text", "a", "-", "-"], roboto);
-  assert(!noFormat.success);
-  assertEquals(noFormat.stdout.length, 0);
-  assert(noFormat.stderr.includes("--format is required"), noFormat.stderr);
-  // Bad --format value.
-  const badFormat = await runCliStdin(["--format", "xyz", "-", "-"], roboto);
-  assert(!badFormat.success);
-  assert(badFormat.stderr.includes("not a supported format"));
-  // stdin SVG font -> file (format from extension).
+cliTest("CLI is file-only (no stdin/stdout, no --format)", async () => {
+  const help = await runCli(["--help"]);
+  assert(help.success);
+  assert(!help.stdout.includes("--format"), help.stdout);
+  assert(!help.stdout.includes("stdin"), help.stdout);
+  assert(!help.stdout.includes("stdout"), help.stdout);
   const dir = await Deno.makeTempDir();
   try {
-    const fromSvg = await runCliStdin(
-      ["--code", "0xe88a", "-", `${dir}/out.ttf`],
-      Deno.readFileSync("fixtures/format-check.svg"),
-    );
-    assert(fromSvg.success, fromSvg.stderr);
-    assert(fontconv.isTTF(Deno.readFileSync(`${dir}/out.ttf`)));
-    // --format overrides the output extension.
-    const override = await runCliStdin(
-      ["--text", "a", "--format", "woff", "-", `${dir}/out.ttf`],
-      roboto,
-    );
-    assert(override.success, override.stderr);
-    assert(fontconv.isWOFF(Deno.readFileSync(`${dir}/out.ttf`)));
-    // Selector file "-" would fight the font for stdin.
-    const selector = await runCliStdin(
-      ["--text-file", "-", "-", `${dir}/out.ttf`],
-      roboto,
-    );
-    assert(!selector.success);
-    assert(selector.stderr.includes("not supported"), selector.stderr);
+    // "-" is a plain (missing) file path now, not a stream.
+    const dash = await runCli(["--text", "a", "-", `${dir}/out.ttf`]);
+    assert(!dash.success);
+    assert(dash.stderr.includes("fontconv:"), dash.stderr);
+    assert(!dash.stderr.includes("Uncaught"), dash.stderr);
+    const format = await runCli([
+      "--format",
+      "woff2",
+      ROBOTO,
+      `${dir}/out.woff2`,
+    ]);
+    assert(!format.success);
+    assert(format.stderr.includes("unknown option"), format.stderr);
+    // Output format comes from the extension, case-insensitively.
+    const upper = await runCli(["--text", "a", ROBOTO, `${dir}/out.TTF`]);
+    assert(upper.success, upper.stderr);
+    assert(fontconv.isTTF(Deno.readFileSync(`${dir}/out.TTF`)));
+    const noExt = await runCli(["--text", "a", ROBOTO, `${dir}/out`]);
+    assert(!noExt.success);
+    assert(noExt.stderr.includes("not a supported format"), noExt.stderr);
+    // In-place conversion is refused and leaves the input intact.
+    const inPlace = `${dir}/in.ttf`;
+    Deno.copyFileSync(ROBOTO, inPlace);
+    const before = Deno.readFileSync(inPlace);
+    const same = await runCli(["--text", "a", inPlace, inPlace]);
+    assert(!same.success);
+    assert(same.stderr.includes("same file"), same.stderr);
+    assertEquals(Deno.readFileSync(inPlace), before);
   } finally {
     await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("Verbatim glyf: composites keep components, no instructions", async () => {
+  const roboto = Deno.readFileSync(ROBOTO);
+  // U+00E9 (e-acute) is a composite of e + acute in Roboto,
+  // with hinting instructions in the source records.
+  const out = new Uint8Array(
+    await fontconv.convert(roboto, ".ttf", {
+      text: "\u00e9",
+      removeLigatures: true,
+    }),
+  );
+  const font = await fontconv.getFont(out);
+  // .notdef + e-acute + its two component glyphs.
+  assertEquals(font.glyphs.length, 4);
+  assertEquals(cmapKeys(font), ["233"]);
+  const source = await fontconv.getFont(roboto);
+  assertEquals(
+    font.charToGlyph("\u00e9").advanceWidth,
+    source.charToGlyph("\u00e9").advanceWidth,
+  );
+  assertEquals(
+    font.charToGlyph("\u00e9").path.commands,
+    source.charToGlyph("\u00e9").path.commands,
+  );
+  // No glyph record carries instructions, and maxp says so.
+  const glyf = tableBytes(out, "glyf")!;
+  const loca = tableBytes(out, "loca")!;
+  const locaView = new DataView(loca.buffer, loca.byteOffset);
+  const glyfView = new DataView(glyf.buffer, glyf.byteOffset);
+  for (let i = 0; i < font.glyphs.length!; i++) {
+    const start = locaView.getUint32(i * 4, false);
+    const end = locaView.getUint32((i + 1) * 4, false);
+    if (start === end) continue;
+    const contours = glyfView.getInt16(start, false);
+    if (contours > 0) {
+      assertEquals(
+        glyfView.getUint16(start + 10 + contours * 2, false),
+        0,
+        `glyph ${i} instructions`,
+      );
+    } else {
+      // Composite: WE_HAVE_INSTRUCTIONS (0x0100) is cleared.
+      let pos = start + 10;
+      for (;;) {
+        const flags = glyfView.getUint16(pos, false);
+        assertEquals(flags & 0x0100, 0, `glyph ${i} instruction flag`);
+        pos += 4 + (flags & 0x0001 ? 4 : 2);
+        if (flags & 0x0008) pos += 2;
+        else if (flags & 0x0040) pos += 4;
+        else if (flags & 0x0080) pos += 8;
+        if (!(flags & 0x0020)) break;
+      }
+    }
+  }
+  const maxp = tableBytes(out, "maxp")!;
+  const maxpView = new DataView(maxp.buffer, maxp.byteOffset);
+  assertEquals(maxpView.getUint16(4, false), 4); // numGlyphs
+  assert(maxpView.getUint16(10, false) > 0); // maxCompositePoints
+  assertEquals(maxpView.getUint16(14, false), 1); // maxZones
+  assertEquals(maxpView.getUint16(26, false), 0); // maxSizeOfInstructions
+  assertEquals(maxpView.getUint16(28, false), 2); // maxComponentElements
+  // Roundtrip: re-subsetting the verbatim output still works.
+  const again = await fontconv.getFont(
+    await fontconv.convert(out, ".ttf", {
+      text: "\u00e9",
+      removeLigatures: true,
+    }),
+  );
+  assertEquals(cmapKeys(again), ["233"]);
+  assert(again.charToGlyph("\u00e9").path.commands!.length > 0);
+});
+
+Deno.test("sfnt checksum adjustment is exact", async () => {
+  const roboto = Deno.readFileSync(ROBOTO);
+  for (const format of [".ttf", ".otf"] as const) {
+    const out = new Uint8Array(
+      await fontconv.convert(roboto, format, { text: "abc\u00e9" }),
+    );
+    let sum = 0;
+    const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    for (let i = 0; i + 4 <= out.length; i += 4) {
+      sum = (sum + view.getUint32(i, false)) >>> 0;
+    }
+    assertEquals(sum, 0xb1b0afba, format);
   }
 });
 
