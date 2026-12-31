@@ -194,3 +194,129 @@ Deno.test("Double Quote check", async () => {
   const font = await fontconv.getFont(woff2);
   assertExists(font.charToGlyph('"'));
 });
+
+import { collectIvdEntries } from "@marmooo/ttf2svg";
+import { assert, assertRejects } from "@std/assert";
+
+Deno.test("IVD check", async () => {
+  const file = Deno.readFileSync("test/ivd-test.ttf");
+  const svg = await fontconv.convert(file, ".svg", { text: "A" });
+  assert(svg.includes(`unicode="A${String.fromCodePoint(0xFE00)}"`));
+  const svgNoIvd = await fontconv.convert(file, ".svg", {
+    text: "A",
+    removeIvd: true,
+  });
+  assert(!svgNoIvd.includes(String.fromCodePoint(0xFE00)));
+  // Binary output keeps IVD via injected cmap format 14
+  // (.ttf goes through SVG and loses it; see README).
+  const ttf = await fontconv.convert(file, ".otf", { text: "A" });
+  const entries = collectIvdEntries(new Uint8Array(ttf));
+  assertEquals(entries.length, 1);
+  assertEquals(entries[0].base, 0x41);
+  assertEquals(entries[0].vs, 0xFE00);
+  const font = await fontconv.getFont(new Uint8Array(ttf));
+  assert(font.glyphs.get(entries[0].glyphID).path.commands.length > 0);
+  const woff2 = await fontconv.convert(file, ".woff2", { text: "A" });
+  const roundtrip = await fontconv.convert(woff2, ".otf", { text: "A" });
+  assertEquals(collectIvdEntries(new Uint8Array(roundtrip)).length, 1);
+  const ttfNoIvd = await fontconv.convert(file, ".otf", {
+    text: "A",
+    removeIvd: true,
+  });
+  assertEquals(collectIvdEntries(new Uint8Array(ttfNoIvd)).length, 0);
+});
+
+Deno.test("Variation check", async () => {
+  const file = Deno.readFileSync("test/vf-test.ttf");
+  const svgDefault = await fontconv.convert(file, ".svg", { text: "a" });
+  const svgBold = await fontconv.convert(file, ".svg", {
+    text: "a",
+    variation: "wght=700",
+  });
+  assert(svgDefault !== svgBold);
+  const ttfDefault = await fontconv.convert(file, ".ttf", { text: "a" });
+  const ttfBold = await fontconv.convert(file, ".ttf", {
+    text: "a",
+    variation: { wght: 700 },
+  });
+  const glyphDefault = (await fontconv.getFont(new Uint8Array(ttfDefault)))
+    .charToGlyph("a");
+  const glyphBold = (await fontconv.getFont(new Uint8Array(ttfBold)))
+    .charToGlyph("a");
+  assert(glyphDefault.path.toPathData() !== glyphBold.path.toPathData());
+  await assertRejects(() =>
+    fontconv.convert(file, ".ttf", { text: "a", variation: "xxxx=1" })
+  );
+  const roboto = Deno.readFileSync("test/Roboto-Regular.ttf");
+  await assertRejects(() =>
+    fontconv.convert(roboto, ".ttf", { text: "a", variation: "wght=700" })
+  );
+});
+
+Deno.test("COLR check", async () => {
+  const file = Deno.readFileSync("test/colr-test.ttf");
+  const svg = await fontconv.convert(file, ".svg");
+  assert(svg.includes("fill=") || svg.includes("fill:"));
+  const svgPlain = await fontconv.convert(file, ".svg", {
+    removeColor: true,
+  });
+  assert(!svgPlain.includes("fill="));
+  const svgPalette = await fontconv.convert(file, ".svg", { palette: 0 });
+  assert(svgPalette.includes("fill=") || svgPalette.includes("fill:"));
+  await assertRejects(() => fontconv.convert(file, ".svg", { palette: 99 }));
+  // Color cannot be written to binary formats.
+  await assertRejects(() => fontconv.convert(file, ".ttf", { palette: 0 }));
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(" "));
+  try {
+    const ttf = await fontconv.convert(file, ".ttf");
+    assert(fontconv.isTTF(new Uint8Array(ttf)));
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert(warnings.some((warning) => warning.includes("COLR")));
+});
+
+Deno.test("removeNotdef and inapplicable options", async () => {
+  const file = Deno.readFileSync("test/Roboto-Regular.ttf");
+  const svg = await fontconv.convert(file, ".svg", { text: "a" });
+  assert(svg.includes("<missing-glyph"));
+  const svgNoNotdef = await fontconv.convert(file, ".svg", {
+    text: "a",
+    removeNotdef: true,
+  });
+  assert(!svgNoNotdef.includes("<missing-glyph"));
+  await assertRejects(() =>
+    fontconv.convert(file, ".svg", { text: "a", viewBox: "expand" })
+  );
+});
+
+Deno.test({
+  name: "CLI variation",
+  // dnt's Node shim has no Deno.Command.
+  ignore: typeof Deno.Command !== "function",
+  fn: async () => {
+    const out = await Deno.makeTempFile({ suffix: ".ttf" });
+    const command = new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "-A",
+        "--min-dep-age",
+        "0",
+        "cli.js",
+        "--text",
+        "a",
+        "--variation",
+        "wght=700",
+        "test/vf-test.ttf",
+        out,
+      ],
+    });
+    const { success } = await command.output();
+    assert(success);
+    const font = await fontconv.getFont(Deno.readFileSync(out));
+    assertExists(font.charToGlyph("a"));
+    await Deno.remove(out);
+  },
+});

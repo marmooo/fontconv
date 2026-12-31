@@ -35,6 +35,18 @@ program
   .option(
     "--remove-ligatures",
     "remove ligatures associated with the glyphs",
+  )
+  .option("--remove-notdef", "remove .notdef glyph (.svg output)")
+  .option("--remove-ivd", "remove IVD variation sequences")
+  .option("--remove-color", "remove COLR color (plain outlines)")
+  .option(
+    "--palette <number>",
+    "CPAL palette index (.svg output)",
+    (v) => Number(v),
+  )
+  .option(
+    "--variation <string>",
+    "variable font instance, e.g. wght=700,opsz=14",
   );
 program.parse();
 
