@@ -19,13 +19,22 @@ npm install fontconv -g
 ## Usage
 
 ```ts
-import { convert } from "fontconv";
+import { convert } from "npm:fontconv";
 
-const options = { text: "abcdef" };
-const inFont = Deno.readFileSync(inPath);
-const outFont = await convert(inFont, ".woff2", options);
-Deno.writeFileSync(outPath, outFont);
+const inFont = Deno.readFileSync("in.ttf");
+const outFont = await convert(inFont, ".woff2", { text: "abcdef" });
+Deno.writeFileSync("out.woff2", outFont);
 ```
+
+`convert(font, format, options)`: `font` is the font bytes (`Uint8Array`; SVG
+fonts may also be passed as a string), `format` is `".ttf"` / `".otf"` /
+`".eot"` / `".svg"` / `".woff"` / `".woff2"` (case-insensitive, dot optional).
+Options: one glyph selector (`text` / `code` / `name` / `ligature`, or the
+`*File` variants; no selector converts the whole font) plus `removeLigatures`,
+`removeNotdef`, `removeIvd`, `removeColor`, `palette`, and `variation`. Unknown
+options throw. EOT is output-only. Also exported: `getFont`, `otf2ttf`,
+`getNameMap`, `getLigatureMap`, and the `isTTF` / `isOTF` / `isEOT` / `isSVG` /
+`isWOFF` / `isWOFF2` magic checks.
 
 ### CLI
 
@@ -63,7 +72,7 @@ Options:
 fontconv in.ttf out.woff
 fontconv in.woff2 out.otf
 fontconv --text abcdef in.ttf out.woff2
-fontconv --text-file charaters.lst in.ttf out.woff2
+fontconv --text-file characters.lst in.ttf out.woff2
 fontconv --code 0x61,98 in.ttf out.woff2
 fontconv --code-file codepoints.lst in.ttf out.woff2
 fontconv --name alarm,box in.otf out.woff
