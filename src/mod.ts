@@ -1,4 +1,4 @@
-import { getLigatureMap } from "./ligature.ts";
+import { getLigatureMap, parseLigatures } from "./ligature.ts";
 import type { Ligature } from "./ligature.ts";
 // @ts-expect-error: wawoff2 ships no types
 import { compress, decompress } from "wawoff2";
@@ -7,9 +7,9 @@ import { compress, decompress } from "wawoff2";
 // @ts-expect-error: opentype.js ships no types
 import opentypeImport from "opentype.js";
 import {
-  collectIvdEntries,
   filterGlyphs,
   font2svgFont,
+  parseCmap14,
   parseVariation,
 } from "@marmooo/ttf2svg";
 import type { IvdEntry, VariationCoords } from "@marmooo/ttf2svg";
@@ -57,7 +57,7 @@ const { Font, Glyph, parse } = opentype;
 
 // Extra tables/glyph data injected into a written binary font.
 interface SfntExtra {
-  ivd?: { base: number; vs: number; gid: number }[];
+  ivd?: { base: number; vs: number; gid: number }[]; // gid -1 = default UVS
   colr?: Uint8Array;
   cpal?: Uint8Array | null;
   glyphNames?: (string | number | undefined)[];
@@ -75,14 +75,19 @@ export function isOTF(uint8Array: FontContent): boolean {
 }
 
 export function isTTF(uint8Array: FontContent): boolean {
-  return uint8Array[0] === 0x00 &&
-    uint8Array[1] === 0x01 &&
-    uint8Array[2] === 0x00 &&
-    uint8Array[3] === 0x00;
+  const magic = typeof uint8Array === "string"
+    ? uint8Array.slice(0, 4)
+    : String.fromCharCode(...uint8Array.subarray(0, 4));
+  return magic === "\x00\x01\x00\x00" || magic === "true" ||
+    magic === "typ1";
 }
 
 export function isEOT(uint8Array: FontContent): boolean {
-  return uint8Array[34] === 0x4C && uint8Array[35] === 0x50;
+  // "LP" at 34 is necessary but not sufficient: those bytes are
+  // a table checksum in sfnt/WOFF, so known magics win first.
+  return !isTTF(uint8Array) && !isOTF(uint8Array) &&
+    !isWOFF(uint8Array) && !isWOFF2(uint8Array) &&
+    uint8Array[34] === 0x4C && uint8Array[35] === 0x50;
 }
 
 export function isSVG(object: unknown): object is string {
@@ -113,7 +118,47 @@ export function isWOFF2(uint8Array: FontContent): boolean {
 // }
 // opentype.js parse failures on malformed input surface as
 // bare DataView RangeErrors; name the actual problem instead.
+// opentype.js expands cmap format 12 groups codepoint by
+// codepoint; a crafted endCode (0x95000065) OOMs the process
+// before any error. Validate groups before handing over.
+function validateCmap12(bytes: Uint8Array): void {
+  let cmap: Uint8Array | null;
+  try {
+    cmap = extractTable(bytes, "cmap");
+  } catch {
+    return; // opentype.js parse will report it as Invalid font data
+  }
+  if (!cmap || cmap.length < 4) return;
+  const view = new DataView(cmap.buffer, cmap.byteOffset, cmap.byteLength);
+  const count = view.getUint16(2, false);
+  let total = 0;
+  for (let i = 0; i < count; i++) {
+    if (4 + i * 8 + 8 > cmap.length) return;
+    const sub = view.getUint32(4 + i * 8 + 4, false);
+    if (sub + 16 > cmap.length || view.getUint16(sub, false) !== 12) continue;
+    const groups = view.getUint32(sub + 12, false);
+    if (sub + 16 + groups * 12 > cmap.length) {
+      throw new Error("Invalid font data: truncated cmap format 12");
+    }
+    for (let g = 0; g < groups; g++) {
+      const o = sub + 16 + g * 12;
+      const start = view.getUint32(o, false);
+      const end = view.getUint32(o + 4, false);
+      if (end > 0x10FFFF || start > end) {
+        throw new Error(
+          `Invalid font data: cmap format 12 range ${start}..${end}`,
+        );
+      }
+      total += end - start + 1;
+      if (total > 0x110000) {
+        throw new Error("Invalid font data: cmap format 12 too large");
+      }
+    }
+  }
+}
+
 function parseFont(buffer: ArrayBuffer): FontObject {
+  validateCmap12(new Uint8Array(buffer));
   try {
     return parse(buffer);
   } catch (error) {
@@ -153,6 +198,9 @@ export async function getFont(
   fontContent: FontContent,
 ): Promise<FontObject> {
   if (isSVG(fontContent)) {
+    if (!/<svg[\s>]/.test(fontContent.slice(0, 4096))) {
+      throw new Error("Invalid font data: not an SVG font");
+    }
     const ttf = svg2ttf(fontContent);
     return parseFont(ttf.buffer.buffer as ArrayBuffer);
   } else if (isWOFF2(fontContent)) {
@@ -207,7 +255,9 @@ function svgWithGlyphNames(font: FontObject, svg: string): string {
   const names = new Map<string, string>();
   for (const glyph of Object.values(font.glyphs.glyphs)) {
     if (glyph.unicode != null && typeof glyph.name === "string" && glyph.name) {
-      names.set(String.fromCodePoint(glyph.unicode), glyph.name);
+      if (glyph.unicode <= 0x10FFFF) {
+        names.set(String.fromCodePoint(glyph.unicode), glyph.name);
+      }
     }
   }
   const ligatureNames = new Set<string>();
@@ -229,7 +279,10 @@ function svgWithGlyphNames(font: FontObject, svg: string): string {
     }
   }
   const escapeAttr = (value: string) =>
-    value.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+    // deno-lint-ignore no-control-regex
+    value.replace(/[^\x09\x0A\x0D\x20-\uD7FF\uE000-\uFFFD]/g, "")
+      .replaceAll("&", "&amp;").replaceAll('"', "&quot;")
+      .replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   return svg.replace(
     /<glyph unicode="([^"]*)"/g,
     (match: string, unicode: string) => {
@@ -285,7 +338,10 @@ function sfntBinary(
   let binary: Uint8Array = new Uint8Array(font.toArrayBuffer());
   const replacements = new Map<string, Uint8Array | null>();
   let magic: number | undefined;
-  if (format === ".ttf" && isOTF(binary)) {
+  if (
+    (format === ".ttf" || format === ".woff" || format === ".eot") &&
+    isOTF(binary)
+  ) {
     const glyf = cffToGlyf(font, binary, extra.glyphNames);
     replacements.set("CFF ", null);
     replacements.set("glyf", glyf.glyf);
@@ -301,9 +357,9 @@ function sfntBinary(
   }
   if (extra.colr) replacements.set("COLR", extra.colr);
   if (extra.cpal) replacements.set("CPAL", extra.cpal);
-  if (replacements.size > 0) {
-    binary = rebuildSfnt(binary, replacements, magic);
-  }
+  // Always rebuild: sorts the table directory (opentype.js
+  // writes it unsorted) and fixes checksums/head adjustment.
+  binary = rebuildSfnt(binary, replacements, magic);
   return binary;
 }
 
@@ -386,7 +442,9 @@ function prepareBinary(
   const ivd = entries.map((entry) => ({
     base: entry.base,
     vs: entry.vs,
-    gid: 1 + prepended + glyphs.length + entry.variantIndex!,
+    gid: entry.variantIndex === -1
+      ? -1
+      : 1 + prepended + glyphs.length + entry.variantIndex!,
   }));
   const tables = color.build ? color.build(idMap) : {};
   return {
@@ -470,61 +528,62 @@ function createLigaturesFont(
   options: Options = {},
   variantGlyphs: FontGlyph[] = [],
 ): { font: FontObject; glyphOrder: FontGlyph[] } {
-  const ligatureMap = getLigatureMap(font, "by");
-  // SVG fonts duplicate a ligature glyph next to its unicode glyph;
-  // match those by glyph name when the index does not line up.
-  const ligatureByName: Record<string, Ligature> = {};
-  for (const ligature of Object.values(ligatureMap)) {
+  // All sequences per target glyph: getLigatureMap(font, "by")
+  // keeps only the last, turning f+i->fi / f+j->fi into f+j only.
+  const byTarget = new Map<number, Ligature[]>();
+  const byName = new Map<string, Ligature[]>();
+  for (const ligature of parseLigatures(font)) {
+    // A component with no cmap entry cannot be typed; writing it
+    // would produce an invalid componentCount=1 ligature.
+    if (ligature.sub.length < 2 || ligature.name.length < 2) continue;
+    if (!byTarget.has(ligature.by)) byTarget.set(ligature.by, []);
+    byTarget.get(ligature.by)!.push(ligature);
     const target = font.glyphs.get(ligature.by);
-    if (target?.name) ligatureByName[target.name] = ligature;
-  }
-  const ligatureFor = (glyph: FontGlyph): Ligature | undefined =>
-    ligatureMap[String(glyph.index)] ??
-      (glyph.name ? ligatureByName[glyph.name] : undefined);
-  const charSet = new Set<string>();
-  for (const glyph of glyphs) {
-    const ligature = ligatureFor(glyph);
-    if (ligature) {
-      Array.from(ligature.name).forEach((char) => {
-        charSet.add(char);
-      });
+    if (typeof target?.name === "string" && target.name) {
+      if (!byName.has(target.name)) byName.set(target.name, []);
+      byName.get(target.name)!.push(ligature);
     }
   }
-  glyphs.forEach((glyph) => {
-    const char = glyph.unicode == null
-      ? ""
-      : String.fromCodePoint(glyph.unicode);
-    if (charSet.has(char)) charSet.delete(char);
-  });
-
+  const ligaturesFor = (glyph: FontGlyph): Ligature[] =>
+    byTarget.get(glyph.index!) ??
+      (typeof glyph.name === "string" ? byName.get(glyph.name) ?? [] : []);
+  // Component glyphs the subset is missing (by source glyph id,
+  // so aliased codepoints sharing a glyph still resolve).
+  const selectedIds = new Set(glyphs.map((g) => g.index));
   const ligatureGlyphs: FontGlyph[] = [];
-  charSet.forEach((char) => {
-    const unicode = char.codePointAt(0);
-    const glyphIndex = font.encoding.cmap.glyphIndexMap[unicode!];
-    const glyph = font.glyphs.get(glyphIndex as number);
-    ligatureGlyphs.push(glyph);
-  });
+  const added = new Set<number>();
+  for (const glyph of glyphs) {
+    for (const ligature of ligaturesFor(glyph)) {
+      for (const componentId of ligature.sub) {
+        if (selectedIds.has(componentId) || added.has(componentId)) continue;
+        const component = font.glyphs.get(componentId);
+        if (component) {
+          added.add(componentId);
+          ligatureGlyphs.push(component);
+        }
+      }
+    }
+  }
   const newGlyphs = [...ligatureGlyphs, ...glyphs, ...variantGlyphs];
   const tmpFont = createTemporaryFont(font, newGlyphs, options);
-
-  const charMap: Record<string, number> = {};
+  const newId = new Map<number, number>();
   newGlyphs.forEach((glyph, index) => {
-    const char = glyph.unicode == null
-      ? ""
-      : String.fromCodePoint(glyph.unicode);
-    charMap[char] = index + 1;
-  });
-  glyphs.forEach((glyph, i) => {
-    const ligature = ligatureFor(glyph);
-    if (ligature) {
-      const sub = Array.from(ligature.name)
-        .map((char) => charMap[char]);
-      const by = ligatureGlyphs.length + i + 1;
-      tmpFont.substitution.addLigature("liga", { sub, by });
-      glyph.name = ligature.name;
+    const source = glyph.sourceGlyphIndex ?? glyph.index;
+    if (source !== undefined && !newId.has(source)) {
+      newId.set(source, index + 1);
     }
   });
-
+  glyphs.forEach((glyph, i) => {
+    for (const ligature of ligaturesFor(glyph)) {
+      const sub = ligature.sub.map((id) => newId.get(id));
+      if (sub.some((id) => id === undefined)) continue;
+      tmpFont.substitution.addLigature("liga", {
+        sub: sub as number[],
+        by: ligatureGlyphs.length + i + 1,
+      });
+      if (!glyph.name) glyph.name = ligature.name;
+    }
+  });
   const otf = tmpFont.toArrayBuffer();
   const newFont = parse(otf);
   return { font: newFont, glyphOrder: newGlyphs };
@@ -539,7 +598,14 @@ function createFont(
   options: Options,
   variantGlyphs: FontGlyph[] = [],
 ): { font: FontObject; glyphOrder: FontGlyph[] } {
-  if (options.removeLigatures) {
+  const ligatureTargets = options.removeLigatures
+    ? new Set<number>()
+    : new Set([...parseLigatures(font)].map((l) => l.by));
+  const hasLigature = glyphs.some((glyph) => ligatureTargets.has(glyph.index!));
+  if (!hasLigature) {
+    // Also the large-font fast path: createLigaturesFont writes
+    // and re-parses the whole subset, doubling binary time/RSS
+    // for CJK subsets with no ligatures at all.
     const glyphOrder = [...glyphs, ...variantGlyphs];
     return {
       font: createTemporaryFont(font, glyphOrder, options),
@@ -575,7 +641,32 @@ const SINGLE_GLYPH_OPTIONS = [
   "translateY",
 ] as const;
 
+const KNOWN_OPTIONS = new Set([
+  "text",
+  "textFile",
+  "code",
+  "codeFile",
+  "name",
+  "nameFile",
+  "ligature",
+  "ligatureFile",
+  "removeLigatures",
+  "removeNotdef",
+  "removeNotDef",
+  "removeIvd",
+  "removeColor",
+  "palette",
+  "variation",
+  ...SINGLE_GLYPH_OPTIONS,
+]);
+
 function normalizeOptions(options: Options, format: string): Options {
+  // A typo'd option must not silently convert the full font.
+  for (const key of Object.keys(options)) {
+    if (!KNOWN_OPTIONS.has(key)) {
+      throw new Error(`Unknown option "${key}"`);
+    }
+  }
   const opts = { ...options };
   // Historical spelling in fontconv tests/callers.
   if (opts.removeNotDef !== undefined && opts.removeNotdef === undefined) {
@@ -656,33 +747,67 @@ function ivdVariantGlyphs(
   options: Options,
 ): { entries: IvdVariantEntry[]; variantGlyphs: FontGlyph[] } {
   if (!buffer || options.removeIvd) return { entries: [], variantGlyphs: [] };
-  let all: IvdVariantEntry[];
+  let cmap14;
   try {
-    all = collectIvdEntries(buffer);
+    cmap14 = parseCmap14(buffer);
   } catch {
     return { entries: [], variantGlyphs: [] };
   }
-  const selected = new Set(
-    glyphs.map((glyph) => glyph.unicode).filter((cp) => cp != null),
-  );
-  const entries = all.filter((entry) => selected.has(entry.base));
+  // Every codepoint mapping to a selected glyph, not just
+  // glyph.unicode: an IVD base may be the alias codepoint.
+  const selectedIds = new Set(glyphs.map((g) => g.index));
+  const selected = new Set<number>();
+  for (
+    const [cp, gid] of Object.entries(font.encoding.cmap.glyphIndexMap)
+  ) {
+    if (selectedIds.has(gid)) selected.add(Number(cp));
+  }
+  for (const glyph of glyphs) {
+    if (glyph.unicode != null) selected.add(glyph.unicode);
+  }
+  const isVs = (vs: number) =>
+    (vs >= 0xFE00 && vs <= 0xFE0F) || (vs >= 0xE0100 && vs <= 0xE01EF);
+  const entries: IvdVariantEntry[] = [];
   const variantGlyphs: FontGlyph[] = [];
   const indexByGlyphID = new Map<number, number>();
-  for (const entry of entries) {
-    if (!indexByGlyphID.has(entry.glyphID)) {
-      const source = font.glyphs.get(entry.glyphID);
-      bakeVariation(font, source, options);
-      indexByGlyphID.set(entry.glyphID, variantGlyphs.length);
-      const clone = new Glyph({
-        name: typeof source.name === "string" ? source.name : "",
-        advanceWidth: source.advanceWidth,
-        path: source.path,
+  const numGlyphs = Object.keys(font.glyphs.glyphs).length;
+  for (const [vs, { defaultRanges, nonDefault }] of cmap14) {
+    if (!isVs(vs)) continue;
+    for (const [base, glyphID] of nonDefault) {
+      if (!selected.has(base)) continue;
+      if (glyphID <= 0 || glyphID >= numGlyphs) continue; // crafted gid
+      if (!indexByGlyphID.has(glyphID)) {
+        const source = font.glyphs.get(glyphID);
+        if (!source) continue;
+        bakeVariation(font, source, options);
+        indexByGlyphID.set(glyphID, variantGlyphs.length);
+        const clone = new Glyph({
+          name: typeof source.name === "string" ? source.name : "",
+          advanceWidth: source.advanceWidth,
+          path: source.path,
+        });
+        clone.sourceGlyphIndex = glyphID;
+        clone.leftSideBearing = source.leftSideBearing;
+        variantGlyphs.push(clone);
+      }
+      entries.push({
+        base,
+        vs,
+        glyphID,
+        variantIndex: indexByGlyphID.get(glyphID)!,
       });
-      clone.sourceGlyphIndex = entry.glyphID;
-      variantGlyphs.push(clone);
     }
-    entry.variantIndex = indexByGlyphID.get(entry.glyphID)!;
+    // Default UVS: sequence renders as the base glyph; dropping
+    // the record makes renderers treat it as missing.
+    for (const [start, end] of defaultRanges) {
+      for (let base = start; base <= end && base <= 0x10FFFF; base++) {
+        if (selected.has(base)) {
+          entries.push({ base, vs, glyphID: -1, variantIndex: -1 });
+        }
+      }
+    }
   }
+  entries.sort((a, b) => a.base - b.base || a.vs - b.vs);
   return { entries, variantGlyphs };
 }
 
@@ -757,7 +882,11 @@ function rebuildSfnt(
 ): Uint8Array {
   const existing = tableDirectory(binary);
   const tables: { tag: string; bytes: Uint8Array }[] = [];
+  const seenTags = new Set<string>();
   for (const table of existing) {
+    if (seenTags.has(table.tag)) continue; // duplicate directory entry
+    seenTags.add(table.tag);
+    if (table.offset + table.length > binary.length) continue;
     if (replacements.has(table.tag)) {
       const bytes = replacements.get(table.tag);
       if (bytes) tables.push({ tag: table.tag, bytes });
@@ -772,6 +901,7 @@ function rebuildSfnt(
   for (const [tag, bytes] of replacements) {
     if (bytes) tables.push({ tag, bytes });
   }
+  tables.sort((a, b) => a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0);
   const align4 = (n: number) => (n + 3) & ~3;
   let total = 12 + tables.length * 16;
   for (const table of tables) total += align4(table.bytes.length);
@@ -843,8 +973,27 @@ function cmapWithFormat14(
     byVs.get(entry.vs)!.push(entry);
   }
   const vsList = [...byVs.keys()].sort((a, b) => a - b);
+  const defaults = (vs: number) =>
+    byVs.get(vs)!.filter((e) => e.gid < 0).sort((a, b) => a.base - b.base);
+  const nonDefaults = (vs: number) => byVs.get(vs)!.filter((e) => e.gid >= 0);
+  // Merge consecutive default bases into ranges.
+  const defaultRanges = (vs: number): [number, number][] => {
+    const ranges: [number, number][] = [];
+    for (const entry of defaults(vs)) {
+      const last = ranges.at(-1);
+      if (last && entry.base === last[1] + 1 && last[1] - last[0] < 255) {
+        last[1] = entry.base;
+      } else ranges.push([entry.base, entry.base]);
+    }
+    return ranges;
+  };
   let fmt14Length = 10 + vsList.length * 11;
-  for (const vs of vsList) fmt14Length += 4 + byVs.get(vs)!.length * 5;
+  for (const vs of vsList) {
+    if (defaultRanges(vs).length) {
+      fmt14Length += 4 + defaultRanges(vs).length * 4;
+    }
+    if (nonDefaults(vs).length) fmt14Length += 4 + nonDefaults(vs).length * 5;
+  }
   const fmt14 = new Uint8Array(fmt14Length);
   const fv = new DataView(fmt14.buffer);
   const u24 = (o: number, v: number) => {
@@ -858,17 +1007,28 @@ function cmapWithFormat14(
   let recordOffset = 10;
   let dataOffset = 10 + vsList.length * 11;
   for (const vs of vsList) {
-    const list = byVs.get(vs)!.sort((a, b) => a.base - b.base);
+    const list = nonDefaults(vs).sort((a, b) => a.base - b.base);
+    const ranges = defaultRanges(vs);
     u24(recordOffset, vs);
-    fv.setUint32(recordOffset + 3, 0, false); // no default UVS table
-    fv.setUint32(recordOffset + 7, dataOffset, false);
-    fv.setUint32(dataOffset, list.length, false);
-    list.forEach((entry, i) => {
-      u24(dataOffset + 4 + i * 5, entry.base);
-      fv.setUint16(dataOffset + 7 + i * 5, entry.gid, false);
-    });
+    fv.setUint32(recordOffset + 3, ranges.length ? dataOffset : 0, false);
+    if (ranges.length) {
+      fv.setUint32(dataOffset, ranges.length, false);
+      ranges.forEach(([start, end], i) => {
+        u24(dataOffset + 4 + i * 4, start);
+        fv.setUint8(dataOffset + 7 + i * 4, end - start);
+      });
+      dataOffset += 4 + ranges.length * 4;
+    }
+    fv.setUint32(recordOffset + 7, list.length ? dataOffset : 0, false);
+    if (list.length) {
+      fv.setUint32(dataOffset, list.length, false);
+      list.forEach((entry, i) => {
+        u24(dataOffset + 4 + i * 5, entry.base);
+        fv.setUint16(dataOffset + 7 + i * 5, entry.gid, false);
+      });
+      dataOffset += 4 + list.length * 5;
+    }
     recordOffset += 11;
-    dataOffset += 4 + list.length * 5;
   }
   subs.push({ platform: 0, encoding: 5, bytes: fmt14 });
   let cmapLength = 4 + subs.length * 8;
@@ -923,11 +1083,22 @@ function analyzeColr(
   const u24 = (o: number) =>
     (view.getUint8(o) << 16) | view.getUint16(o + 1, false);
   const u32 = (o: number) => view.getUint32(o, false);
-  const version = u16(0);
+  const version = Math.min(u16(0), 1);
   const numBaseRecords = u16(2);
   const baseRecordsOffset = u32(4);
   const layerRecordsOffset = u32(8);
   const numLayerRecords = u16(12);
+  // Crafted offsets/counts must degrade to no-color, not leak
+  // DataView RangeErrors into conversions that need no color.
+  const inBounds = (offset: number, length: number) =>
+    offset >= 0 && offset + length <= colr.length;
+  if (
+    (numBaseRecords && !inBounds(baseRecordsOffset, numBaseRecords * 6)) ||
+    (numLayerRecords && !inBounds(layerRecordsOffset, numLayerRecords * 4))
+  ) {
+    console.warn("fontconv: malformed COLR table; color is lost");
+    return null;
+  }
   const v0 = new Map<number, { first: number; count: number }>();
   const layers: { glyphID: number; paletteIndex: number }[] = [];
   for (let i = 0; i < numLayerRecords; i++) {
@@ -951,7 +1122,9 @@ function analyzeColr(
       itemVariationStoreOffset: u32(30),
     };
     if (header.layerListOffset) {
+      if (!inBounds(header.layerListOffset, 4)) return null;
       const count = u32(header.layerListOffset);
+      if (!inBounds(header.layerListOffset + 4, count * 4)) return null;
       for (let i = 0; i < count; i++) {
         layerPaints.push(
           header.layerListOffset + u32(header.layerListOffset + 4 + i * 4),
@@ -959,7 +1132,9 @@ function analyzeColr(
       }
     }
     if (header.baseGlyphListOffset) {
+      if (!inBounds(header.baseGlyphListOffset, 4)) return null;
       const count = u32(header.baseGlyphListOffset);
+      if (!inBounds(header.baseGlyphListOffset + 4, count * 6)) return null;
       for (let i = 0; i < count; i++) {
         const o = header.baseGlyphListOffset + 4 + i * 6;
         const paintOffset = u32(o + 2);
@@ -969,7 +1144,9 @@ function analyzeColr(
       }
     }
     if (header.clipListOffset) {
+      if (!inBounds(header.clipListOffset, 5)) return null;
       const count = u32(header.clipListOffset + 1);
+      if (!inBounds(header.clipListOffset + 5, count * 7)) return null;
       for (let i = 0; i < count; i++) {
         const o = header.clipListOffset + 5 + i * 7;
         const boxOffset = u24(o + 4);
@@ -1058,11 +1235,18 @@ function buildCpal(
   cpal: Uint8Array | null,
   palette: number | undefined,
 ): Uint8Array | null {
-  if (!cpal) return null;
+  if (!cpal || cpal.length < 12) {
+    if (cpal) console.warn("fontconv: truncated CPAL; color is lost");
+    return null;
+  }
   const out = cpal.slice();
-  if (palette === undefined) return out;
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
   const numPalettes = view.getUint16(4, false);
+  if (12 + numPalettes * 2 > out.length) {
+    console.warn("fontconv: truncated CPAL; color is lost");
+    return null;
+  }
+  if (palette === undefined) return out;
   if (!Number.isInteger(palette) || palette < 0 || palette >= numPalettes) {
     throw new Error(
       `Palette index ${palette} is out of range (font has ${numPalettes} palettes)`,
@@ -1074,6 +1258,39 @@ function buildCpal(
     const first = view.getUint16(12, false);
     view.setUint16(12, view.getUint16(12 + palette * 2, false), false);
     view.setUint16(12 + palette * 2, first, false);
+    // CPAL v1: paletteTypes / paletteLabels follow the color
+    // records; swap those entries too or metadata lies.
+    if (
+      view.getUint16(0, false) >= 1 && out.length >= 12 + numPalettes * 2 + 12
+    ) {
+      const tail = 12 + numPalettes * 2;
+      const types = view.getUint32(tail + 4, false);
+      const labels = view.getUint32(tail + 8, false);
+      const swap32 = (base: number) => {
+        if (base && base + numPalettes * 4 <= out.length) {
+          const a = view.getUint32(base, false);
+          view.setUint32(
+            base,
+            view.getUint32(base + palette * 4, false),
+            false,
+          );
+          view.setUint32(base + palette * 4, a, false);
+        }
+      };
+      const swap16 = (base: number) => {
+        if (base && base + numPalettes * 2 <= out.length) {
+          const a = view.getUint16(base, false);
+          view.setUint16(
+            base,
+            view.getUint16(base + palette * 2, false),
+            false,
+          );
+          view.setUint16(base + palette * 2, a, false);
+        }
+      };
+      swap32(types);
+      swap16(labels);
+    }
   }
   return out;
 }
@@ -1099,14 +1316,23 @@ function buildColrTables(
   const v0Records = v0Bases.map((id) => {
     const range = v0.get(id)!;
     const first = layerRecords.length;
-    for (const layer of layers.slice(range.first, range.first + range.count)) {
+    // Clamp to records that exist; the header count must match
+    // what was written, and u16 fields must not wrap (shared
+    // layer ranges duplicated per base amplified 232KB -> 80MB).
+    const slice = layers.slice(range.first, range.first + range.count);
+    for (const layer of slice) {
       layerRecords.push({
         glyphID: idMap.get(layer.glyphID) ?? 0,
         paletteIndex: layer.paletteIndex,
       });
     }
-    return { glyphID: idMap.get(id)!, first, count: range.count };
+    return { glyphID: idMap.get(id)!, first, count: slice.length };
   });
+  if (layerRecords.length > 0xFFFF || v0Records.length > 0xFFFF) {
+    throw new Error(
+      "COLR layer records exceed 65535 in subset; use removeColor",
+    );
+  }
   // A subset with only COLRv0 bases must not claim version 1:
   // renderers prefer the v1 list and would draw those glyphs
   // without color.
@@ -1241,7 +1467,11 @@ function buildColrTablesFromFont(
         paletteIndex: layer.paletteIndex,
       });
     }
-    return { glyphID: idMap.get(id)!, first, count: record.numLayers };
+    return {
+      glyphID: idMap.get(id)!,
+      first,
+      count: layerRecords.length - first,
+    };
   });
   const colrBytes = new Uint8Array(
     14 + baseRecords.length * 6 + layerRecords.length * 4,
@@ -1291,6 +1521,32 @@ type ColrBuild = (
   idMap: Map<number, number>,
 ) => { colr?: Uint8Array; cpal?: Uint8Array | null };
 
+// palette on a COLR font whose subset has no color glyphs is a
+// validated no-op (SVG already behaved that way); on a font
+// without COLR it throws.
+function validatePalette(
+  font: FontObject,
+  buffer: Uint8Array | undefined,
+  palette: number | undefined,
+): void {
+  if (palette === undefined) return;
+  const cpal = buffer ? extractTable(buffer, "CPAL") : null;
+  const numPalettes = cpal && cpal.length >= 6
+    ? new DataView(cpal.buffer, cpal.byteOffset).getUint16(4, false)
+    : font.tables.cpal?.colorRecordIndices?.length;
+  if (!font.tables.colr?.baseGlyphRecords?.length && !cpal) {
+    throw new Error("palette option requires a COLR font");
+  }
+  if (
+    numPalettes !== undefined &&
+    (!Number.isInteger(palette) || palette < 0 || palette >= numPalettes)
+  ) {
+    throw new Error(
+      `Palette index ${palette} is out of range (font has ${numPalettes} palettes)`,
+    );
+  }
+}
+
 function colorGlyphs(
   font: FontObject,
   buffer: Uint8Array | undefined,
@@ -1314,9 +1570,7 @@ function colorGlyphs(
     );
     const baseIds = new Set(selectedIds.filter((id) => records.has(id)));
     if (baseIds.size === 0) {
-      if (options.palette !== undefined) {
-        throw new Error("palette option requires a COLR font");
-      }
+      validatePalette(font, buffer, options.palette);
       return { clones: [], build: null };
     }
     needed = new Set();
@@ -1332,9 +1586,7 @@ function colorGlyphs(
     build = (idMap) =>
       buildColrTablesFromFont(font, baseIds, idMap, options.palette);
   } else {
-    if (options.palette !== undefined) {
-      throw new Error("palette option requires a COLR font");
-    }
+    validatePalette(font, buffer, options.palette);
     return { clones: [], build: null };
   }
   const clones: FontGlyph[] = [];
@@ -1487,8 +1739,21 @@ interface EncodedGlyph {
 function encodeGlyph(contours: ContourPoint[][]): EncodedGlyph {
   if (contours.length === 0) return { bytes: new Uint8Array(0), points: 0 };
   const points = contours.flat();
-  const xs = points.map((p) => p.x);
-  const ys = points.map((p) => p.y);
+  if (points.length > 0xFFFF || contours.length > 0x7FFF) {
+    throw new Error(
+      `Glyph too complex for glyf: ${points.length} points, ${contours.length} contours`,
+    );
+  }
+  let xMin = Infinity, yMin = Infinity, xMax = -Infinity, yMax = -Infinity;
+  for (const p of points) {
+    if (p.x < -32768 || p.x > 32767 || p.y < -32768 || p.y > 32767) {
+      throw new Error(`Glyph coordinate out of glyf range: ${p.x},${p.y}`);
+    }
+    xMin = Math.min(xMin, p.x);
+    yMin = Math.min(yMin, p.y);
+    xMax = Math.max(xMax, p.x);
+    yMax = Math.max(yMax, p.y);
+  }
   const flags: number[] = [];
   const xBytes: number[] = [];
   const yBytes: number[] = [];
@@ -1528,10 +1793,10 @@ function encodeGlyph(contours: ContourPoint[][]): EncodedGlyph {
   );
   const view = new DataView(bytes.buffer);
   view.setInt16(0, contours.length, false);
-  view.setInt16(2, Math.min(...xs), false);
-  view.setInt16(4, Math.min(...ys), false);
-  view.setInt16(6, Math.max(...xs), false);
-  view.setInt16(8, Math.max(...ys), false);
+  view.setInt16(2, xMin, false);
+  view.setInt16(4, yMin, false);
+  view.setInt16(6, xMax, false);
+  view.setInt16(8, yMax, false);
   let end = -1;
   contours.forEach((contour, i) => {
     end += contour.length;
@@ -1545,12 +1810,7 @@ function encodeGlyph(contours: ContourPoint[][]): EncodedGlyph {
     bytes,
     points: points.length,
     contours: contours.length,
-    bounds: [
-      Math.min(...xs),
-      Math.min(...ys),
-      Math.max(...xs),
-      Math.max(...ys),
-    ],
+    bounds: [xMin, yMin, xMax, yMax],
   };
 }
 
@@ -1587,12 +1847,12 @@ function cffToGlyf(
   maxpView.setUint16(4, glyphs.length, false);
   maxpView.setUint16(
     6,
-    Math.max(0, ...encoded.map((g) => g.points)),
+    encoded.reduce((m, g) => Math.max(m, g.points), 0),
     false,
   );
   maxpView.setUint16(
     8,
-    Math.max(0, ...encoded.map((g) => g.contours ?? 0)),
+    encoded.reduce((m, g) => Math.max(m, g.contours ?? 0), 0),
     false,
   );
   maxpView.setUint16(14, 2, false); // maxZones
@@ -1600,25 +1860,46 @@ function cffToGlyf(
   const headView = new DataView(head.buffer, head.byteOffset, head.byteLength);
   const bounds = encoded.filter((g) => g.bounds).map((g) => g.bounds!);
   if (bounds.length) {
-    headView.setInt16(36, Math.min(...bounds.map((b) => b[0])), false);
-    headView.setInt16(38, Math.min(...bounds.map((b) => b[1])), false);
-    headView.setInt16(40, Math.max(...bounds.map((b) => b[2])), false);
-    headView.setInt16(42, Math.max(...bounds.map((b) => b[3])), false);
+    headView.setInt16(
+      36,
+      bounds.reduce((m, b) => Math.min(m, b[0]), Infinity),
+      false,
+    );
+    headView.setInt16(
+      38,
+      bounds.reduce((m, b) => Math.min(m, b[1]), Infinity),
+      false,
+    );
+    headView.setInt16(
+      40,
+      bounds.reduce((m, b) => Math.max(m, b[2]), -Infinity),
+      false,
+    );
+    headView.setInt16(
+      42,
+      bounds.reduce((m, b) => Math.max(m, b[3]), -Infinity),
+      false,
+    );
   }
   headView.setInt16(50, 1, false); // indexToLocFormat: long
   // post format 2 keeps glyph names (opentype.js writes
   // format 3; the old svg2ttf route preserved names).
+  // One custom name per glyph, never shared: opentype.js's post
+  // parser reads a name for every glyph with index >= 258
+  // (not per unique index), so shared names misalign/crash it.
   const customNames: string[] = [];
-  const customIndex = new Map<string, number>();
   const nameIndices = glyphs.map((glyph, i) => {
     const raw = glyphNames?.[i] ?? glyph.name;
-    const name = typeof raw === "string" ? raw : "";
-    if (name === ".notdef") return 0;
-    if (!customIndex.has(name)) {
-      customIndex.set(name, 258 + customNames.length);
-      customNames.push(name);
-    }
-    return customIndex.get(name)!;
+    // Empty/invalid names break post format 2 readers
+    // (opentype.js crashes on a zero-length custom name);
+    // synthesize a valid one. Ligature sequence names may
+    // contain combining marks etc. - sanitize to post charset.
+    const name = typeof raw === "string" && raw
+      ? raw.replace(/[^A-Za-z0-9._]/g, "_")
+      : `glyph${i}`;
+    if (name === ".notdef" && i === 0) return 0;
+    customNames.push(name);
+    return 257 + customNames.length;
   });
   const encoder = new TextEncoder();
   const encodedNames = customNames.map((name) =>
@@ -1665,7 +1946,18 @@ export async function convert(
   format: string,
   options: Options = {},
 ): Promise<string | Uint8Array> {
+  format = format.trim().toLowerCase();
+  if (!format.startsWith(".")) format = `.${format}`;
   const opts = normalizeOptions(options, format);
+  if (
+    typeof fontContent !== "string" &&
+    fontContent.subarray(0, 4096).includes(0x3C) &&
+    /^\s*(<\?xml|<svg|<!DOCTYPE)/.test(
+      new TextDecoder().decode(fontContent.subarray(0, 4096)),
+    )
+  ) {
+    fontContent = new TextDecoder().decode(fontContent);
+  }
   const { font, buffer } = await getFontAndBuffer(fontContent);
   applyVariation(font, opts);
   if (format === ".svg") {

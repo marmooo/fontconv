@@ -176,7 +176,7 @@ Deno.test("Ligature check (opentype.js)", async () => {
   const glyph1 = font1.charToGlyph(char);
   const glyph2 = font2.charToGlyph(char);
   assertEquals(glyph1.name, "home");
-  assertEquals(glyph2.name, "");
+  assertEquals(glyph2.name, "glyph1"); // synthesized post name
 
   const path1 = glyph1.path.toPathData();
   const path2 = glyph2.path.toPathData();
@@ -964,7 +964,7 @@ Deno.test("Malformed input errors", async () => {
   await assertRejects(
     () => fontconv.convert("<html>hi</html>", ".ttf"),
     Error,
-    "Can't find <font> tag",
+    "not an SVG font",
   );
   await assertRejects(
     () => fontconv.getFont(new Uint8Array([1, 2, 3])),
@@ -976,7 +976,7 @@ Deno.test("Malformed input errors", async () => {
     Error,
     ".eot format input is not supported",
   );
-  for (const format of [".xyz", "ttf", ".TTF", ""]) {
+  for (const format of [".xyz", ""]) {
     await assertRejects(
       () => fontconv.convert(roboto, format as ".ttf", { text: "a" }),
       Error,
@@ -1205,4 +1205,52 @@ cliTest("CLI conversion flags", async () => {
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
+});
+
+Deno.test("Audit fixes: format, unknown options, woff flavor", async () => {
+  const roboto = Deno.readFileSync(ROBOTO);
+  // Format is case-insensitive and the dot is optional.
+  assert(fontconv.isTTF(await fontconv.convert(roboto, "TTF", { text: "a" })));
+  // A typo'd option must not silently convert the full font.
+  await assertRejects(
+    // deno-lint-ignore no-explicit-any
+    () => fontconv.convert(roboto, ".ttf", { texxt: "a" } as any),
+    Error,
+    'Unknown option "texxt"',
+  );
+  // WOFF flavor must match the embedded outlines (glyf, not CFF).
+  const woff = await fontconv.convert(roboto, ".woff", { text: "a" });
+  const flavor = new DataView(woff.buffer, woff.byteOffset).getUint32(4);
+  assertEquals(flavor, 0x00010000);
+  const back = await fontconv.getFont(woff);
+  assertEquals(cmapKeys(back), ["97"]);
+  // SVG passed as bytes is detected by content.
+  const svg = await fontconv.convert(roboto, ".svg", { text: "a" });
+  const fromSvgBytes = await fontconv.convert(
+    new TextEncoder().encode(svg),
+    ".ttf",
+    { text: "a" },
+  );
+  assert(fontconv.isTTF(fromSvgBytes));
+  // palette on a COLR font with a non-color subset is a no-op.
+  const colr = Deno.readFileSync(COLR);
+  await fontconv.convert(colr, ".ttf", { text: " ", palette: 0 });
+  await assertRejects(
+    () => fontconv.convert(colr, ".ttf", { text: " ", palette: 99 }),
+    Error,
+    "out of range",
+  );
+});
+
+Deno.test("Audit fixes: IVD default UVS kept", async () => {
+  const ivd = Deno.readFileSync(IVD);
+  const out = await fontconv.convert(ivd, ".ttf", { text: "Aac" });
+  // cmap14 subtable exists and mentions the default sequence base.
+  const { parseCmap14 } = await import("@marmooo/ttf2svg");
+  const cmap14 = parseCmap14(out);
+  let defaults = 0;
+  for (const { defaultRanges } of cmap14.values()) {
+    defaults += defaultRanges.length;
+  }
+  assert(defaults > 0, "default UVS ranges preserved");
 });

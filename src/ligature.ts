@@ -8,6 +8,15 @@ export interface Ligature {
 
 type ReverseGlyphIndexMap = Record<number, string>;
 
+// Cmap entries outside Unicode (crafted fonts) must not crash
+// String.fromCodePoint; they simply have no character.
+function charOf(codePoint: number): string {
+  return codePoint >= 0 && codePoint <= 0x10FFFF &&
+      !(codePoint >= 0xD800 && codePoint <= 0xDFFF)
+    ? String.fromCodePoint(codePoint)
+    : "";
+}
+
 function* parseCoverageFormat1(
   subtable: GsubSubtable,
   reverseGlyphIndexMap: ReverseGlyphIndexMap,
@@ -19,11 +28,10 @@ function* parseCoverageFormat1(
       const coverage1 = reverseGlyphIndexMap[initialIndex];
       const components = ligature.components.map((component) => {
         const codePoint = reverseGlyphIndexMap[component];
-        return codePoint == null ? "" : String.fromCodePoint(Number(codePoint));
+        return codePoint == null ? "" : charOf(Number(codePoint));
       });
       const sub = [initialIndex, ...ligature.components];
-      const name =
-        (coverage1 == null ? "" : String.fromCodePoint(Number(coverage1))) +
+      const name = (coverage1 == null ? "" : charOf(Number(coverage1))) +
         components.join("");
       yield { name, sub, by: ligature.ligGlyph };
     }
@@ -35,21 +43,29 @@ function* parseCoverageFormat2(
   reverseGlyphIndexMap: ReverseGlyphIndexMap,
 ): Generator<Ligature> {
   if (!subtable.ligatureSets) return;
-  const coverage2: number[] = [];
-  subtable.coverage!.ranges!.forEach((coverage) => {
-    for (let c = coverage.start; c <= coverage.end; c++) {
-      coverage2.push(c);
+  // Expand only as far as ligatureSets can reference, honouring
+  // each range's coverage index: crafted ranges (e.g. 500 x
+  // 0..65535) otherwise expand to tens of millions of entries
+  // before a single ligature is looked at.
+  const limit = subtable.ligatureSets.length;
+  const coverage2: number[] = new Array(limit);
+  for (const range of subtable.coverage!.ranges!) {
+    const index = (range as { index?: number }).index ?? 0;
+    const count = Math.min(range.end - range.start + 1, limit - index);
+    for (let i = 0; i < count; i++) {
+      if (index + i >= 0) coverage2[index + i] = range.start + i;
     }
-  });
+    if (index >= limit) break;
+  }
   for (let i = 0; i < subtable.ligatureSets.length; i++) {
     for (const ligature of subtable.ligatureSets[i]) {
+      if (coverage2[i] === undefined) continue;
       const components = ligature.components.map((component) => {
         const codePoint = reverseGlyphIndexMap[component];
-        return codePoint == null ? "" : String.fromCodePoint(Number(codePoint));
+        return codePoint == null ? "" : charOf(Number(codePoint));
       });
       const coverage = reverseGlyphIndexMap[coverage2[i]];
-      const name =
-        (coverage == null ? "" : String.fromCodePoint(Number(coverage))) +
+      const name = (coverage == null ? "" : charOf(Number(coverage))) +
         components.join("");
       const sub = [coverage2[i], ...ligature.components];
       yield { name, sub, by: ligature.ligGlyph };

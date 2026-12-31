@@ -11,7 +11,7 @@ export type { Font, Glyph, VariationCoords } from "@marmooo/ttf2svg";
 // ttf2svg options apply per output format (see README table);
 // the single-glyph SVG ones (viewBox/metrics/width/height/
 // glyphHeight/translateY) throw instead of being ignored.
-export interface Options extends Ttf2svgOptions {
+export interface Options extends Omit<Ttf2svgOptions, "buffer"> {
   // Historical fontconv spelling of removeNotdef.
   removeNotDef?: boolean;
 }
@@ -40,6 +40,7 @@ export interface FontGlyph extends Glyph {
   sourceGlyphIndex?: number;
   // Variation coords key already baked into path/advanceWidth.
   variationBaked?: string;
+  leftSideBearing?: number;
 }
 
 export interface FontObject extends Font {
