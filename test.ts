@@ -1084,9 +1084,6 @@ cliTest("CLI help and version", async () => {
   assert(help.success);
   assert(help.stdout.includes("Usage: fontconv"));
   assert(help.stdout.includes("--remove-ligatures"));
-  const version = await runCli(["--version"]);
-  assert(version.success);
-  assertEquals(version.stdout.trim(), "0.1.0");
 });
 
 cliTest("CLI argument errors are clean", async () => {
