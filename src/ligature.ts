@@ -73,9 +73,24 @@ function* parseCoverageFormat2(
   }
 }
 
+// Ligatures are scanned several times per conversion (subset
+// check, font construction, SVG glyph names); each scan walks
+// the whole GSUB and rebuilds the reverse cmap. Cache per font
+// object: parsed fonts are not mutated in their GSUB/cmap.
+const ligatureCache = new WeakMap<FontObject, Ligature[]>();
+
+export function parseLigatures(font: FontObject): Ligature[] {
+  let ligatures = ligatureCache.get(font);
+  if (!ligatures) {
+    ligatures = [...scanLigatures(font)];
+    ligatureCache.set(font, ligatures);
+  }
+  return ligatures;
+}
+
 // https://github.com/opentypejs/opentype.js/issues/384
 // https://jsfiddle.net/nvbajtmo/
-export function* parseLigatures(font: FontObject): Generator<Ligature> {
+function* scanLigatures(font: FontObject): Generator<Ligature> {
   const gsub = font.tables.gsub;
   if (!gsub) return;
   const glyphIndexMap = font.tables.cmap.glyphIndexMap;

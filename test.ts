@@ -1254,3 +1254,489 @@ Deno.test("Audit fixes: IVD default UVS kept", async () => {
   }
   assert(defaults > 0, "default UVS ranges preserved");
 });
+
+// --- Audit v8: COLR rebuild, metadata, CLI streams, fuzz -----
+
+function tableBytes(bytes: Uint8Array, tag: string): Uint8Array | undefined {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let i = 0; i < view.getUint16(4, false); i++) {
+    const o = 12 + i * 16;
+    const name = String.fromCharCode(
+      bytes[o],
+      bytes[o + 1],
+      bytes[o + 2],
+      bytes[o + 3],
+    );
+    if (name === tag) {
+      const offset = view.getUint32(o + 8, false);
+      return bytes.slice(offset, offset + view.getUint32(o + 12, false));
+    }
+  }
+  return undefined;
+}
+
+// Every glyph id a COLR table references (v0 bases/layers, v1
+// bases, PaintGlyph/PaintColrGlyph, clip ranges), by walking
+// the reachable paint graph.
+function colrGlyphIds(bytes: Uint8Array): number[] {
+  const colr = tableBytes(bytes, "COLR");
+  if (!colr) return [];
+  const v = new DataView(colr.buffer, colr.byteOffset, colr.byteLength);
+  const u8 = (o: number) => v.getUint8(o);
+  const u16 = (o: number) => v.getUint16(o, false);
+  const u24 = (o: number) => (v.getUint8(o) << 16) | v.getUint16(o + 1, false);
+  const u32 = (o: number) => v.getUint32(o, false);
+  const ids: number[] = [];
+  const numBase = u16(2);
+  const baseOff = u32(4);
+  const layerOff = u32(8);
+  for (let i = 0; i < numBase; i++) {
+    const o = baseOff + i * 6;
+    ids.push(u16(o));
+    for (let j = 0; j < u16(o + 4); j++) {
+      ids.push(u16(layerOff + (u16(o + 2) + j) * 4));
+    }
+  }
+  if (u16(0) < 1 || colr.length < 34) return ids;
+  const layerPaints: number[] = [];
+  const layerListOff = u32(18);
+  if (layerListOff) {
+    for (let i = 0; i < u32(layerListOff); i++) {
+      layerPaints.push(layerListOff + u32(layerListOff + 4 + i * 4));
+    }
+  }
+  const visited = new Set<number>();
+  const walk = (offset: number) => {
+    if (offset <= 0 || offset >= colr.length || visited.has(offset)) return;
+    visited.add(offset);
+    const format = u8(offset);
+    if (format === 1) {
+      for (let i = 0; i < u8(offset + 1); i++) {
+        walk(layerPaints[u32(offset + 2) + i]);
+      }
+    } else if (format === 10) {
+      ids.push(u16(offset + 4));
+      walk(offset + u24(offset + 1));
+    } else if (format === 11) {
+      ids.push(u16(offset + 1));
+    } else if (format >= 12 && format <= 31) {
+      walk(offset + u24(offset + 1));
+    } else if (format === 32) {
+      walk(offset + u24(offset + 1));
+      walk(offset + u24(offset + 5));
+    }
+  };
+  const baseListOff = u32(14);
+  if (baseListOff) {
+    for (let i = 0; i < u32(baseListOff); i++) {
+      const o = baseListOff + 4 + i * 6;
+      ids.push(u16(o));
+      walk(baseListOff + u32(o + 2));
+    }
+  }
+  const clipOff = u32(22);
+  if (clipOff) {
+    for (let i = 0; i < u32(clipOff + 1); i++) {
+      const o = clipOff + 5 + i * 7;
+      ids.push(u16(o), u16(o + 2));
+    }
+  }
+  return ids;
+}
+
+Deno.test("COLR subset rebuilds only reachable paints", async () => {
+  const colr = Deno.readFileSync(COLR);
+  const sourceColr = tableBytes(colr, "COLR")!;
+  assertEquals(sourceColr.length, 453);
+  const normalize = (svg: string) =>
+    [...svg.matchAll(/fill="[^"]*"/g)].map((m) =>
+      m[0].replace(/url\(#grad\d+\)/, "url(#grad)")
+    ).join(",");
+  for (const char of "ABCDEFGHIJK") {
+    const out = new Uint8Array(
+      await fontconv.convert(colr, ".ttf", { text: char }),
+    );
+    const font = await fontconv.getFont(out);
+    const outColr = tableBytes(out, "COLR");
+    if (char === "G") {
+      assertEquals(outColr, undefined); // no color glyph selected
+      continue;
+    }
+    assertExists(outColr);
+    // The whole source table used to be copied verbatim.
+    assert(
+      outColr.length < sourceColr.length,
+      `${char}: COLR ${outColr.length} !< ${sourceColr.length}`,
+    );
+    // No stale source glyph ids anywhere in the graph.
+    for (const gid of colrGlyphIds(out)) {
+      assert(gid < font.glyphs.length!, `${char}: stale gid ${gid}`);
+    }
+    // Rendering is unchanged (fills, modulo gradient ids).
+    const before = await fontconv.convert(colr, ".svg", { text: char });
+    const after = await fontconv.convert(out, ".svg", { text: char });
+    assertEquals(normalize(after), normalize(before), char);
+    // Re-subsetting the subset keeps working and does not grow.
+    const again = new Uint8Array(
+      await fontconv.convert(out, ".ttf", { text: char }),
+    );
+    assert(tableBytes(again, "COLR")!.length <= outColr.length, char);
+  }
+  // A v0-only subset is a version 0 table with just its records.
+  const a = new Uint8Array(await fontconv.convert(colr, ".ttf", { text: "A" }));
+  const aColr = tableBytes(a, "COLR")!;
+  assertEquals(new DataView(aColr.buffer).getUint16(0, false), 0);
+  assertEquals(aColr.length, 14 + 6 + 3 * 4);
+  // Full conversion keeps every paint (no shrink, no loss).
+  const full = new Uint8Array(await fontconv.convert(colr, ".ttf"));
+  assertEquals(tableBytes(full, "COLR")!.length, sourceColr.length);
+  for (const gid of colrGlyphIds(full)) {
+    assert(gid < (await fontconv.getFont(full)).glyphs.length!);
+  }
+});
+
+Deno.test("Metadata tables preserved (OS/2, name, head, hhea, post)", async () => {
+  const roboto = Deno.readFileSync(ROBOTO);
+  const source = await fontconv.getFont(roboto);
+  for (const format of [".ttf", ".otf", ".woff2"] as const) {
+    const out = new Uint8Array(
+      await fontconv.convert(roboto, format, { text: "abc" }),
+    );
+    // woff2 needs decompression to inspect tables; getFont does it.
+    const font = await fontconv.getFont(out);
+    const os2 = font.tables.os2!;
+    const srcOs2 = source.tables.os2!;
+    assertEquals(os2.version, srcOs2.version, format);
+    assertEquals(os2.usWeightClass, 400, format); // writer said 500
+    assertEquals(os2.fsType, srcOs2.fsType, format);
+    assertEquals(os2.panose, srcOs2.panose, format);
+    assertEquals(os2.achVendID, "GOOG", format); // writer said XXXX
+    assertEquals(os2.sTypoAscender, srcOs2.sTypoAscender, format);
+    assertEquals(os2.usWinAscent, srcOs2.usWinAscent, format);
+    assertEquals(os2.sCapHeight, srcOs2.sCapHeight, format);
+    assertEquals(os2.ulUnicodeRange1, srcOs2.ulUnicodeRange1, format);
+    // First/last describe the subset, not the source.
+    assertEquals(os2.usFirstCharIndex, 0x61, format);
+    assertEquals(os2.usLastCharIndex, 0x63, format);
+    assertEquals(font.tables.head!.fontRevision, 3.009, format);
+    assertEquals(font.tables.head!.created, source.tables.head!.created);
+    assertEquals(font.tables.hhea!.ascender, source.tables.hhea!.ascender);
+    assertEquals(
+      font.tables.hhea!.advanceWidthMax,
+      source.tables.hhea!.advanceWidthMax,
+    );
+    assertEquals(font.tables.hhea!.numberOfHMetrics, font.glyphs.length);
+    assertEquals(font.tables.post!.underlinePosition, -150, format);
+    if (format !== ".woff2") {
+      // name table is byte-identical to the source (no
+      // synthesized uniqueID/preferred records, no ltag).
+      assertEquals(tableBytes(out, "name"), tableBytes(roboto, "name"));
+      assertEquals(tableBytes(out, "ltag"), undefined);
+      assertExists(tableBytes(out, "gasp"));
+    }
+  }
+  // fsType is the embedding licence: COLR fixture says 4.
+  const colrOut = await fontconv.getFont(
+    await fontconv.convert(Deno.readFileSync(COLR), ".ttf", { text: "A" }),
+  );
+  assertEquals(colrOut.tables.os2!.fsType, 4);
+  assertEquals(colrOut.tables.os2!.usWeightClass, 400);
+  // CFF input keeps its metadata through glyf conversion.
+  const cffOut = await fontconv.getFont(
+    await fontconv.convert(Deno.readFileSync(CFF), ".ttf", { text: "A" }),
+  );
+  assertEquals(cffOut.tables.os2!.achVendID, "ADBO");
+  assertEquals(cffOut.tables.post!.underlinePosition, -125);
+  // WOFF input (no raw tables): OS/2/head/hhea/post rebuilt
+  // from the parsed tables, not writer defaults.
+  const woffOut = await fontconv.getFont(
+    await fontconv.convert(
+      Deno.readFileSync("fixtures/format-check.woff"),
+      ".ttf",
+      { code: "0xe88a" },
+    ),
+  );
+  assertEquals(woffOut.tables.os2!.achVendID, "PfEd");
+  assertEquals(woffOut.tables.os2!.usWeightClass, 400);
+  assertEquals(woffOut.tables.post!.underlinePosition, 5);
+  // A baked wght instance updates weight class and macStyle.
+  const bold = await fontconv.getFont(
+    await fontconv.convert(Deno.readFileSync(VF), ".ttf", {
+      text: "a",
+      variation: "wght=700",
+    }),
+  );
+  assertEquals(bold.tables.os2!.usWeightClass, 700);
+  assertEquals(bold.tables.head!.macStyle & 1, 1);
+  assert(bold.tables.os2!.fsSelection & 0x0020);
+});
+
+type DenoCommandStdinCtor = new (
+  command: string,
+  options: { args: string[]; stdin: string; stdout: string; stderr: string },
+) => {
+  spawn(): {
+    stdin: { getWriter(): WritableStreamDefaultWriter<Uint8Array> };
+    output(): Promise<{
+      success: boolean;
+      code: number;
+      stdout: Uint8Array;
+      stderr: Uint8Array;
+    }>;
+  };
+};
+
+async function runCliStdin(
+  args: string[],
+  stdin: Uint8Array,
+): Promise<{ success: boolean; stdout: Uint8Array; stderr: string }> {
+  const Command = DenoCommand as unknown as DenoCommandStdinCtor;
+  const child = new Command(Deno.execPath(), {
+    args: ["run", "-A", "--min-dep-age", "0", "src/cli.ts", ...args],
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const writer = child.stdin.getWriter();
+  try {
+    await writer.write(stdin);
+    await writer.close();
+  } catch {
+    // The CLI may reject the arguments before reading stdin
+    // (e.g. missing --format); writing then hits a broken pipe.
+  }
+  const { success, stdout, stderr } = await child.output();
+  return { success, stdout, stderr: new TextDecoder().decode(stderr) };
+}
+
+cliTest("CLI stdin/stdout and --format", async () => {
+  const roboto = Deno.readFileSync(ROBOTO);
+  // stdin -> stdout, format from --format.
+  const piped = await runCliStdin(
+    ["--text", "abc", "--format", "woff2", "-", "-"],
+    roboto,
+  );
+  assert(piped.success, piped.stderr);
+  assert(fontconv.isWOFF2(piped.stdout));
+  const font = await fontconv.getFont(piped.stdout);
+  assertEquals(cmapKeys(font), ["97", "98", "99"]);
+  // SVG on stdout is text.
+  const svg = await runCliStdin(
+    ["--text", "a", "--format", ".svg", "-", "-"],
+    roboto,
+  );
+  assert(svg.success, svg.stderr);
+  assert(new TextDecoder().decode(svg.stdout).includes('unicode="a"'));
+  // stdout without --format is a clean error, nothing written.
+  const noFormat = await runCliStdin(["--text", "a", "-", "-"], roboto);
+  assert(!noFormat.success);
+  assertEquals(noFormat.stdout.length, 0);
+  assert(noFormat.stderr.includes("--format is required"), noFormat.stderr);
+  // Bad --format value.
+  const badFormat = await runCliStdin(["--format", "xyz", "-", "-"], roboto);
+  assert(!badFormat.success);
+  assert(badFormat.stderr.includes("not a supported format"));
+  // stdin SVG font -> file (format from extension).
+  const dir = await Deno.makeTempDir();
+  try {
+    const fromSvg = await runCliStdin(
+      ["--code", "0xe88a", "-", `${dir}/out.ttf`],
+      Deno.readFileSync("fixtures/format-check.svg"),
+    );
+    assert(fromSvg.success, fromSvg.stderr);
+    assert(fontconv.isTTF(Deno.readFileSync(`${dir}/out.ttf`)));
+    // --format overrides the output extension.
+    const override = await runCliStdin(
+      ["--text", "a", "--format", "woff", "-", `${dir}/out.ttf`],
+      roboto,
+    );
+    assert(override.success, override.stderr);
+    assert(fontconv.isWOFF(Deno.readFileSync(`${dir}/out.ttf`)));
+    // Selector file "-" would fight the font for stdin.
+    const selector = await runCliStdin(
+      ["--text-file", "-", "-", `${dir}/out.ttf`],
+      roboto,
+    );
+    assert(!selector.success);
+    assert(selector.stderr.includes("not supported"), selector.stderr);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+// Deterministic PRNG so fuzz failures reproduce.
+function mulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+Deno.test("Fuzz: random subset roundtrips keep glyphs and advances", async () => {
+  const rand = mulberry32(0xC0FFEE);
+  const pick = <T>(items: readonly T[]): T =>
+    items[Math.floor(rand() * items.length)];
+  const pools: {
+    file: string;
+    codes: number[];
+    extra?: fontconv.Options[];
+  }[] = [
+    {
+      file: ROBOTO,
+      codes: [..."abcXYZ019 .,;:!?@#%&*()[]{}<>|/\\'\"`~^_+-="].map((c) =>
+        c.codePointAt(0)!
+      ),
+    },
+    { file: BOOTSTRAP, codes: [0xf102, 0xf1c9, 0xf213, 0xf309, 0xf406] },
+    { file: MATERIAL, codes: [0xe88a, 0xe5d2, 0xe87d, 0xe8b8] },
+    {
+      file: COLR,
+      codes: [..."ABCDEFGHIJK"].map((c) => c.codePointAt(0)!),
+      extra: [{}, { removeColor: true }, { palette: 1 }],
+    },
+    {
+      file: IVD,
+      codes: [..."Aac"].map((c) => c.codePointAt(0)!),
+      extra: [{}, { removeIvd: true }],
+    },
+    { file: CFF, codes: [0x20, 0x41, 0x3042, 0x6f22] },
+    {
+      file: VF,
+      codes: [0x20, 0x41, 0x52, 0x61, 0x67],
+      extra: [{}, { variation: "wght=700" }],
+    },
+  ];
+  const formats = [".ttf", ".otf", ".woff", ".woff2"] as const;
+  for (let iteration = 0; iteration < 48; iteration++) {
+    const pool = pick(pools);
+    const bytes = Deno.readFileSync(pool.file);
+    const source = await fontconv.getFont(bytes);
+    const count = 1 + Math.floor(rand() * 4);
+    const codes = [
+      ...new Set(
+        Array.from({ length: count }, () => pick(pool.codes)),
+      ),
+    ];
+    const options: fontconv.Options = {
+      code: codes.map((c) => `0x${c.toString(16)}`).join(","),
+      ...(pool.extra ? pick(pool.extra) : {}),
+      ...(rand() < 0.25 ? { removeLigatures: true } : {}),
+    };
+    let current: Uint8Array = bytes;
+    let advances: Map<number, number> | undefined;
+    const steps = 1 + Math.floor(rand() * 3);
+    for (let step = 0; step < steps; step++) {
+      const format = pick(formats);
+      // A baked variation instance is no longer a variable
+      // font; later steps must not re-apply the option.
+      const stepOptions = step === 0
+        ? options
+        : { ...options, variation: undefined };
+      const out = new Uint8Array(
+        await fontconv.convert(current, format, stepOptions),
+      );
+      assertMagic(format, out);
+      const font = await fontconv.getFont(out);
+      const label = `${pool.file} iter=${iteration} step=${step} ${format} ${
+        JSON.stringify(options)
+      }`;
+      for (const code of codes) {
+        const gid = font.encoding.cmap.glyphIndexMap[code];
+        assert(gid !== undefined && gid > 0, `${label}: cmap ${code}`);
+        const glyph = font.glyphs.get(gid);
+        if (!options.variation && step === 0) {
+          const sourceGlyph = source.glyphs.get(
+            source.encoding.cmap.glyphIndexMap[code],
+          );
+          assertEquals(glyph.advanceWidth, sourceGlyph.advanceWidth, label);
+        }
+        advances ??= new Map();
+        if (advances.has(code)) {
+          assertEquals(glyph.advanceWidth, advances.get(code), label);
+        } else advances.set(code, glyph.advanceWidth);
+      }
+      // COLR references never point outside the subset.
+      if (format === ".ttf" || format === ".otf") {
+        for (const gid of colrGlyphIds(out)) {
+          assert(gid < font.glyphs.length!, `${label}: COLR gid ${gid}`);
+        }
+      }
+      current = out;
+    }
+    // Final SVG rendering contains every selected character.
+    const svg = await fontconv.convert(current, ".svg", {
+      ...options,
+      variation: undefined,
+    });
+    for (const code of codes) {
+      const char = String.fromCodePoint(code);
+      if (!/[&<>"']/.test(char)) {
+        assert(svg.includes(`unicode="${char}"`), `svg ${pool.file} ${code}`);
+      }
+    }
+  }
+});
+
+Deno.test("Fuzz: mutated and truncated inputs fail cleanly", async () => {
+  const rand = mulberry32(0xBAD5EED);
+  const fixtures = [COLR, "fixtures/format-check.ttf", IVD];
+  for (let iteration = 0; iteration < 60; iteration++) {
+    const bytes = Deno.readFileSync(
+      fixtures[iteration % fixtures.length],
+    ).slice();
+    if (rand() < 0.3) {
+      // Truncation.
+      const cut = Math.floor(rand() * bytes.length);
+      const truncated = bytes.slice(0, cut);
+      try {
+        const out = await fontconv.convert(truncated, ".ttf", { text: "Aa" });
+        await fontconv.getFont(out as Uint8Array);
+      } catch (error) {
+        assert(error instanceof Error, `truncated ${cut}: ${error}`);
+      }
+      continue;
+    }
+    const flips = 1 + Math.floor(rand() * 8);
+    for (let i = 0; i < flips; i++) {
+      bytes[Math.floor(rand() * bytes.length)] = Math.floor(rand() * 256);
+    }
+    try {
+      const out = await fontconv.convert(bytes, ".ttf", { text: "Aa" });
+      // A conversion that succeeds must produce a parseable font.
+      const font = await fontconv.getFont(out as Uint8Array);
+      assert(font.glyphs.length! >= 1);
+    } catch (error) {
+      assert(error instanceof Error, `mutated iter=${iteration}: ${error}`);
+      assert(
+        !(error instanceof RangeError),
+        `mutated iter=${iteration}: leaked RangeError ${error}`,
+      );
+    }
+  }
+});
+
+Deno.test("Out-of-order selection keeps outlines with their glyphs", async () => {
+  // Selection order differs from source glyph order; encoding
+  // sorted by source index used to swap outlines/advances.
+  const cff = Deno.readFileSync(CFF);
+  const options = { code: "0x20,0x6f22,0x41" };
+  for (const format of [".ttf", ".otf", ".woff", ".woff2"] as const) {
+    const out = await fontconv.getFont(
+      await fontconv.convert(cff, format, options),
+    );
+    assertEquals(out.charToGlyph(" ").advanceWidth, 224, format);
+    assertEquals(out.charToGlyph(" ").path.commands!.length, 0, format);
+    assertEquals(out.charToGlyph("漢").advanceWidth, 1000, format);
+    assert(out.charToGlyph("漢").path.commands!.length > 50, format);
+    assertEquals(out.charToGlyph("A").advanceWidth, 608, format);
+    assert(
+      out.charToGlyph("A").path.commands!.length <
+        out.charToGlyph("漢").path.commands!.length,
+      format,
+    );
+  }
+});
