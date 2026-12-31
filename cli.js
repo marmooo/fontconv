@@ -41,7 +41,7 @@ program
   .option("--remove-color", "remove COLR color (plain outlines)")
   .option(
     "--palette <number>",
-    "CPAL palette index (.svg output)",
+    "CPAL palette index",
     (v) => Number(v),
   )
   .option(

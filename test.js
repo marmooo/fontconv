@@ -207,9 +207,9 @@ Deno.test("IVD check", async () => {
     removeIvd: true,
   });
   assert(!svgNoIvd.includes(String.fromCodePoint(0xFE00)));
-  // Binary output keeps IVD via injected cmap format 14
-  // (.ttf goes through SVG and loses it; see README).
-  const ttf = await fontconv.convert(file, ".otf", { text: "A" });
+  // Binary output keeps IVD via injected cmap format 14,
+  // including .ttf (CFF outlines are converted to glyf).
+  const ttf = await fontconv.convert(file, ".ttf", { text: "A" });
   const entries = collectIvdEntries(new Uint8Array(ttf));
   assertEquals(entries.length, 1);
   assertEquals(entries[0].base, 0x41);
@@ -264,18 +264,66 @@ Deno.test("COLR check", async () => {
   const svgPalette = await fontconv.convert(file, ".svg", { palette: 0 });
   assert(svgPalette.includes("fill=") || svgPalette.includes("fill:"));
   await assertRejects(() => fontconv.convert(file, ".svg", { palette: 99 }));
-  // Color cannot be written to binary formats.
-  await assertRejects(() => fontconv.convert(file, ".ttf", { palette: 0 }));
-  const warnings = [];
-  const originalWarn = console.warn;
-  console.warn = (...args) => warnings.push(args.join(" "));
-  try {
-    const ttf = await fontconv.convert(file, ".ttf");
-    assert(fontconv.isTTF(new Uint8Array(ttf)));
-  } finally {
-    console.warn = originalWarn;
+  // Binary output keeps color via injected COLR/CPAL tables.
+  const tableTags = (bytes) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const tags = [];
+    for (let i = 0; i < view.getUint16(4, false); i++) {
+      const o = 12 + i * 16;
+      tags.push(
+        String.fromCharCode(bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]),
+      );
+    }
+    return tags;
+  };
+  for (const format of [".ttf", ".otf"]) {
+    const binary = new Uint8Array(
+      await fontconv.convert(file, format, { text: "A" }),
+    );
+    const tags = tableTags(binary);
+    assert(tags.includes("COLR") && tags.includes("CPAL"), format);
+    const font = await fontconv.getFont(binary);
+    assertEquals(font.tables.colr.baseGlyphRecords.length, 1);
+    const base = font.charToGlyph("A");
+    assertEquals(font.tables.colr.baseGlyphRecords[0].glyphID, base.index);
+    // Layer glyphs joined the subset.
+    assertEquals(font.tables.colr.layerRecords.length, 3);
+    assertEquals(
+      font.tables.colr.layerRecords.map((layer) =>
+        font.glyphs.get(layer.glyphID).name
+      ),
+      ["A.layer1", "A.layer2", "A.layer3"],
+    );
   }
-  assert(warnings.some((warning) => warning.includes("COLR")));
+  const plain = new Uint8Array(
+    await fontconv.convert(file, ".ttf", { text: "A", removeColor: true }),
+  );
+  assert(!tableTags(plain).includes("COLR"));
+  // palette swaps the requested palette into the default slot.
+  const palette1 = new Uint8Array(
+    await fontconv.convert(file, ".ttf", { text: "A", palette: 1 }),
+  );
+  const fontPalette1 = await fontconv.getFont(palette1);
+  const fontPalette0 = await fontconv.getFont(
+    new Uint8Array(await fontconv.convert(file, ".ttf", { text: "A" })),
+  );
+  assert(
+    JSON.stringify(fontPalette1.tables.cpal.colorRecordIndices) !==
+      JSON.stringify(fontPalette0.tables.cpal.colorRecordIndices),
+  );
+  await assertRejects(() => fontconv.convert(file, ".ttf", { palette: 99 }));
+  // WOFF2 roundtrip keeps color; otf2ttf too.
+  const woff2 = await fontconv.convert(file, ".woff2", { text: "A" });
+  const roundtrip = new Uint8Array(
+    await fontconv.convert(woff2, ".ttf", { text: "A" }),
+  );
+  assert(tableTags(roundtrip).includes("COLR"));
+  const otf = await fontconv.convert(file, ".otf", { text: "A" });
+  const fromOtf = new Uint8Array(
+    fontconv.otf2ttf(new Uint8Array(otf), { text: "A" }),
+  );
+  assert(fontconv.isTTF(fromOtf));
+  assert(tableTags(fromOtf).includes("COLR"));
 });
 
 Deno.test("removeNotdef and inapplicable options", async () => {

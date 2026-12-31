@@ -52,7 +52,7 @@ Options:
   --remove-notdef         remove .notdef glyph (.svg output)
   --remove-ivd            remove IVD variation sequences
   --remove-color          remove COLR color (plain outlines)
-  --palette <number>      CPAL palette index (.svg output)
+  --palette <number>      CPAL palette index
   --variation <string>    variable font instance, e.g. wght=700,opsz=14
   -h, --help              display help for command
 ```
@@ -83,24 +83,29 @@ fontconv --palette 1 in.ttf out.svg
 
 ## Options from @marmooo/ttf2svg
 
-| Option            | .svg              | .otf/.woff/.woff2/.eot         | .ttf                   |
-| ----------------- | ----------------- | ------------------------------ | ---------------------- |
-| `variation`       | instance outlines | baked into outlines/advances   | baked                  |
-| IVD sequences     | kept              | kept (cmap format 14 injected) | lost (via SVG; warned) |
-| `removeIvd`       | yes               | yes                            | yes                    |
-| COLR color        | kept              | lost (plain outlines; warned)  | lost (warned)          |
-| `removeColor`     | yes               | plain outlines                 | plain outlines         |
-| `palette`         | yes               | throws                         | throws                 |
-| `removeNotdef`    | yes               | no (glyph 0 must exist)        | no                     |
-| `removeLigatures` | yes               | yes                            | yes                    |
+| Option            | .svg              | .ttf/.otf/.woff/.woff2/.eot    |
+| ----------------- | ----------------- | ------------------------------ |
+| `variation`       | instance outlines | baked into outlines/advances   |
+| IVD sequences     | kept              | kept (cmap format 14 injected) |
+| `removeIvd`       | yes               | yes                            |
+| COLR color        | kept              | kept (COLR/CPAL injected)      |
+| `removeColor`     | yes               | plain outlines                 |
+| `palette`         | yes               | yes (becomes default palette)  |
+| `removeNotdef`    | yes               | no (glyph 0 must exist)        |
+| `removeLigatures` | yes               | yes                            |
+
+Binary outputs inject cmap format 14 and COLR/CPAL tables into the written font
+with glyph ids remapped to the subset; IVD variant and COLR layer glyphs are
+included in the subset. `.ttf` outlines are converted from CFF to glyf (cubic
+curves approximated by quadratics).
 
 Not applicable: `viewBox`, `metrics`, `width`, `height`, `glyphHeight`, and
 `translateY` are single-glyph SVG options in @marmooo/ttf2svg; fontconv has no
 single-glyph output, so passing them throws instead of being silently ignored.
 
 IVD/COLRv1 need the raw sfnt bytes: TTF/OTF input, or WOFF2 (decompressed
-first). WOFF input keeps COLRv0 color in .svg output but has no IVD. SVG input
-loses IVD sequences and COLR color in svg2ttf. EOT input is not supported.
+first). WOFF input keeps COLRv0 color but has no IVD. SVG input loses IVD
+sequences and COLR color in svg2ttf. EOT input is not supported.
 
 ## License
 
