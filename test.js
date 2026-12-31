@@ -2,19 +2,19 @@ import * as fontconv from "./mod.js";
 import { assertEquals, assertExists } from "@std/assert";
 
 // async function generateTestFile() {
-//   const materialIcons = Deno.readFileSync("test/material-icons.woff2");
+//   const materialIcons = Deno.readFileSync("fixtures/material-icons.woff2");
 //   const svg = await fontconv.convert(materialIcons, ".svg", { code: "0xe88a" });
-//   Deno.writeTextFileSync("test/format-check.svg", svg);
+//   Deno.writeTextFileSync("fixtures/format-check.svg", svg);
 //   const ttf = await fontconv.convert(svg, ".ttf");
-//   Deno.writeFileSync("test/format-check.ttf", ttf);
+//   Deno.writeFileSync("fixtures/format-check.ttf", ttf);
 //   const otf = await fontconv.convert(svg, ".otf");
-//   Deno.writeFileSync("test/format-check.otf", otf);
+//   Deno.writeFileSync("fixtures/format-check.otf", otf);
 //   const eot = await fontconv.convert(svg, ".eot");
-//   Deno.writeFileSync("test/format-check.eot", eot);
+//   Deno.writeFileSync("fixtures/format-check.eot", eot);
 //   const woff = await fontconv.convert(svg, ".woff");
-//   Deno.writeFileSync("test/format-check.woff", woff);
+//   Deno.writeFileSync("fixtures/format-check.woff", woff);
 //   const woff2 = await fontconv.convert(svg, ".woff2");
-//   Deno.writeFileSync("test/format-check.woff2", woff2);
+//   Deno.writeFileSync("fixtures/format-check.woff2", woff2);
 // }
 
 async function getName(uint8Array, code) {
@@ -34,12 +34,12 @@ async function getLigature(uint8Array, code) {
 // await generateTestFile();
 
 Deno.test("Format check", () => {
-  const otf = Deno.readFileSync("test/format-check.otf");
-  const ttf = Deno.readFileSync("test/format-check.ttf");
-  const eot = Deno.readFileSync("test/format-check.eot");
-  const svg = Deno.readTextFileSync("test/format-check.svg");
-  const woff = Deno.readFileSync("test/format-check.woff");
-  const woff2 = Deno.readFileSync("test/format-check.woff2");
+  const otf = Deno.readFileSync("fixtures/format-check.otf");
+  const ttf = Deno.readFileSync("fixtures/format-check.ttf");
+  const eot = Deno.readFileSync("fixtures/format-check.eot");
+  const svg = Deno.readTextFileSync("fixtures/format-check.svg");
+  const woff = Deno.readFileSync("fixtures/format-check.woff");
+  const woff2 = Deno.readFileSync("fixtures/format-check.woff2");
   assertEquals(fontconv.isOTF(otf), true);
   assertEquals(fontconv.isOTF(ttf), false);
   assertEquals(fontconv.isOTF(eot), false);
@@ -78,12 +78,12 @@ Deno.test("Format check", () => {
   assertEquals(fontconv.isWOFF2(woff2), true);
 });
 Deno.test("Input check", async () => {
-  const otf = await Deno.readFile("test/format-check.otf");
-  const ttf = await Deno.readFile("test/format-check.ttf");
-  // const eot = await Deno.readFile("test/format-check.eot");
-  const svg = await Deno.readTextFile("test/format-check.svg");
-  const woff = await Deno.readFile("test/format-check.woff");
-  const woff2 = await Deno.readFile("test/format-check.woff2");
+  const otf = await Deno.readFile("fixtures/format-check.otf");
+  const ttf = await Deno.readFile("fixtures/format-check.ttf");
+  // const eot = await Deno.readFile("fixtures/format-check.eot");
+  const svg = await Deno.readTextFile("fixtures/format-check.svg");
+  const woff = await Deno.readFile("fixtures/format-check.woff");
+  const woff2 = await Deno.readFile("fixtures/format-check.woff2");
   const options = { code: "0xe88a" };
   const otfttf = await fontconv.convert(otf, ".ttf", options);
   const ttfttf = await fontconv.convert(ttf, ".ttf", options);
@@ -99,7 +99,7 @@ Deno.test("Input check", async () => {
   assertEquals(fontconv.isTTF(woff2ttf), true);
 });
 Deno.test("Output check", async () => {
-  const font = Deno.readFileSync("test/material-icons.woff2");
+  const font = Deno.readFileSync("fixtures/material-icons.woff2");
   const options = { code: "0xe88a" };
   const otf = await fontconv.convert(font, ".otf", options);
   const ttf = await fontconv.convert(font, ".ttf", options);
@@ -115,7 +115,7 @@ Deno.test("Output check", async () => {
   assertEquals(fontconv.isWOFF2(woff2), true);
 });
 Deno.test("Options check1", async () => {
-  const font1 = Deno.readFileSync("test/bootstrap-icons.woff2");
+  const font1 = Deno.readFileSync("fixtures/bootstrap-icons.woff2");
   const name = "alarm";
   const code = "0xf102";
   const text = String.fromCharCode(code);
@@ -127,14 +127,14 @@ Deno.test("Options check1", async () => {
   assertEquals(await getName(ttf3, code), name);
 });
 Deno.test("Options check2", async () => {
-  const font = Deno.readFileSync("test/material-icons.woff2");
+  const font = Deno.readFileSync("fixtures/material-icons.woff2");
   const ligature = "home";
   const code = "0xe88a";
   const ttf = await fontconv.convert(font, ".ttf", { ligature });
   assertEquals(await getLigature(ttf, code), ligature);
 });
 Deno.test("Name check", async () => {
-  const font = Deno.readFileSync("test/bootstrap-icons.woff2");
+  const font = Deno.readFileSync("fixtures/bootstrap-icons.woff2");
   const name = "alarm";
   const options = { code: "0xf102", removeNotDef: true };
   const otf = await fontconv.convert(font, ".otf", options);
@@ -150,7 +150,7 @@ Deno.test("Name check", async () => {
   assertEquals(await getName(woff2, code), name);
 });
 Deno.test("Ligature check (opentype.js)", async () => {
-  const file = Deno.readFileSync("test/material-icons.woff2");
+  const file = Deno.readFileSync("fixtures/material-icons.woff2");
   const options1 = { code: "0xe88a" };
   const ttf1 = await fontconv.convert(file, ".ttf", options1);
   const font1 = await fontconv.getFont(ttf1);
@@ -177,7 +177,7 @@ Deno.test("Ligature check (opentype.js)", async () => {
   assertEquals(path1, path2);
 });
 Deno.test("Ligature check (svg2ttf)", async () => {
-  const file = Deno.readFileSync("test/material-icons.woff2");
+  const file = Deno.readFileSync("fixtures/material-icons.woff2");
   const options = { code: "0xe88a" };
   const svg = await fontconv.convert(file, ".svg", options);
   const ttf = await fontconv.convert(svg, ".ttf", options);
@@ -188,7 +188,7 @@ Deno.test("Ligature check (svg2ttf)", async () => {
   assertEquals(values[0].name, "home");
 });
 Deno.test("Double Quote check", async () => {
-  const file = Deno.readFileSync("test/Roboto-Regular.ttf");
+  const file = Deno.readFileSync("fixtures/Roboto-Regular.ttf");
   const options = { text: '"' };
   const woff2 = await fontconv.convert(file, ".woff2", options);
   const font = await fontconv.getFont(woff2);
@@ -199,7 +199,7 @@ import { collectIvdEntries } from "@marmooo/ttf2svg";
 import { assert, assertRejects } from "@std/assert";
 
 Deno.test("IVD check", async () => {
-  const file = Deno.readFileSync("test/ivd-test.ttf");
+  const file = Deno.readFileSync("fixtures/ivd-test.ttf");
   const svg = await fontconv.convert(file, ".svg", { text: "A" });
   assert(svg.includes(`unicode="A${String.fromCodePoint(0xFE00)}"`));
   const svgNoIvd = await fontconv.convert(file, ".svg", {
@@ -227,7 +227,7 @@ Deno.test("IVD check", async () => {
 });
 
 Deno.test("Variation check", async () => {
-  const file = Deno.readFileSync("test/vf-test.ttf");
+  const file = Deno.readFileSync("fixtures/vf-test.ttf");
   const svgDefault = await fontconv.convert(file, ".svg", { text: "a" });
   const svgBold = await fontconv.convert(file, ".svg", {
     text: "a",
@@ -247,14 +247,14 @@ Deno.test("Variation check", async () => {
   await assertRejects(() =>
     fontconv.convert(file, ".ttf", { text: "a", variation: "xxxx=1" })
   );
-  const roboto = Deno.readFileSync("test/Roboto-Regular.ttf");
+  const roboto = Deno.readFileSync("fixtures/Roboto-Regular.ttf");
   await assertRejects(() =>
     fontconv.convert(roboto, ".ttf", { text: "a", variation: "wght=700" })
   );
 });
 
 Deno.test("COLR check", async () => {
-  const file = Deno.readFileSync("test/colr-test.ttf");
+  const file = Deno.readFileSync("fixtures/colr-test.ttf");
   const svg = await fontconv.convert(file, ".svg");
   assert(svg.includes("fill=") || svg.includes("fill:"));
   const svgPlain = await fontconv.convert(file, ".svg", {
@@ -279,7 +279,7 @@ Deno.test("COLR check", async () => {
 });
 
 Deno.test("removeNotdef and inapplicable options", async () => {
-  const file = Deno.readFileSync("test/Roboto-Regular.ttf");
+  const file = Deno.readFileSync("fixtures/Roboto-Regular.ttf");
   const svg = await fontconv.convert(file, ".svg", { text: "a" });
   assert(svg.includes("<missing-glyph"));
   const svgNoNotdef = await fontconv.convert(file, ".svg", {
@@ -309,7 +309,7 @@ Deno.test({
         "a",
         "--variation",
         "wght=700",
-        "test/vf-test.ttf",
+        "fixtures/vf-test.ttf",
         out,
       ],
     });
