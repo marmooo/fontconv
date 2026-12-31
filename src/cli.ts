@@ -69,4 +69,9 @@ async function main() {
   }
 }
 
-main();
+main().catch((error: unknown) => {
+  console.error(
+    `fontconv: ${error instanceof Error ? error.message : String(error)}`,
+  );
+  Deno.exit(1);
+});

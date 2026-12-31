@@ -111,13 +111,28 @@ export function isWOFF2(uint8Array: FontContent): boolean {
 //   const ttfBuffer = new fonteditor.default.TTFWriter().write(ttfObj);
 //   return new Uint8Array(ttfBuffer);
 // }
+// opentype.js parse failures on malformed input surface as
+// bare DataView RangeErrors; name the actual problem instead.
+function parseFont(buffer: ArrayBuffer): FontObject {
+  try {
+    return parse(buffer);
+  } catch (error) {
+    throw new Error(
+      `Invalid font data: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+      { cause: error },
+    );
+  }
+}
+
 export function otf2ttf(
   otf: Uint8Array,
   options: Options = {},
 ): Uint8Array {
   const opts = normalizeOptions(options, ".ttf");
   const buffer = new Uint8Array(otf);
-  const font = parse(
+  const font = parseFont(
     buffer.buffer.slice(
       buffer.byteOffset,
       buffer.byteOffset + buffer.byteLength,
@@ -139,10 +154,10 @@ export async function getFont(
 ): Promise<FontObject> {
   if (isSVG(fontContent)) {
     const ttf = svg2ttf(fontContent);
-    return parse(ttf.buffer.buffer as ArrayBuffer);
+    return parseFont(ttf.buffer.buffer as ArrayBuffer);
   } else if (isWOFF2(fontContent)) {
     const data = await decompress(fontContent);
-    return parse(Uint8Array.from(data).buffer as ArrayBuffer);
+    return parseFont(Uint8Array.from(data).buffer as ArrayBuffer);
   } else if (isEOT(fontContent)) {
     // const ttf = eot2ttf(fontContent);
     // return parse(ttf.buffer);
@@ -150,7 +165,7 @@ export async function getFont(
   } else {
     // Node Buffers are views into a pool; parse needs the exact
     // bytes, not the whole backing buffer.
-    return parse(
+    return parseFont(
       fontContent.buffer.slice(
         fontContent.byteOffset,
         fontContent.byteOffset + fontContent.byteLength,
@@ -169,7 +184,7 @@ async function getFontAndBuffer(
   if (isWOFF2(fontContent)) {
     const data = Uint8Array.from(await decompress(fontContent));
     return {
-      font: parse(
+      font: parseFont(
         data.buffer.slice(
           data.byteOffset,
           data.byteOffset + data.byteLength,
@@ -325,7 +340,20 @@ function prepareBinary(
   _format: string,
   options: Options,
 ): { tempFont: FontObject; extra: SfntExtra } {
-  const glyphs = filterGlyphs(font, options) as FontGlyph[];
+  // Dedupe the selection (repeated text/code, alias codepoints
+  // sharing a glyph) and drop glyph 0: .notdef is always
+  // prepended by createTemporaryFont, and stringToGlyphs maps
+  // characters missing from the font to it, which used to
+  // produce a duplicate .notdef and an empty cmap silently.
+  const seen = new Set<number>();
+  const glyphs = (filterGlyphs(font, options) as FontGlyph[]).filter(
+    (glyph) => {
+      if (glyph.index === undefined || glyph.index === 0) return false;
+      if (seen.has(glyph.index)) return false;
+      seen.add(glyph.index);
+      return true;
+    },
+  );
   if (glyphs.length < 1) {
     throw new Error(
       `No glyphs found for the given options: ${JSON.stringify(options)}`,
@@ -1641,6 +1669,14 @@ export async function convert(
   const { font, buffer } = await getFontAndBuffer(fontContent);
   applyVariation(font, opts);
   if (format === ".svg") {
+    // Binary output already throws for palette on a non-COLR
+    // font (colorGlyphs); ttf2svg alone would ignore it.
+    if (
+      opts.palette !== undefined && !opts.removeColor &&
+      !font.tables.colr?.baseGlyphRecords?.length
+    ) {
+      throw new Error("palette option requires a COLR font");
+    }
     // Direct ttf2svg rendering keeps IVD sequences and COLR
     // color, which a rebuilt subset font would lose.
     let svg = font2svgFont(font, { ...opts, buffer });
