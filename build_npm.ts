@@ -28,7 +28,7 @@ await build({
     license: "MIT",
     repository: {
       type: "git",
-      url: "git+https://github.com/marmooo/fontconv/repo.git",
+      url: "git+https://github.com/marmooo/fontconv.git",
     },
     bugs: {
       url: "https://github.com/marmooo/fontconv/issues",
