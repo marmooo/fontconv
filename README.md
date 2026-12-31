@@ -44,11 +44,13 @@ Usage: fontconv [options] <input> <output>
 Convert and compress fonts (.ttf, .otf, .eot, .svg, .woff, .woff2).
 
 Arguments:
-  input                   Path of input font file
-  output                  Path of output font file
+  input                   Path of input font file ("-" for stdin)
+  output                  Path of output font file ("-" for stdout)
 
 Options:
   -V, --version           output the version number
+  --format <format>       output format: ttf, otf, eot, svg, woff, woff2
+                          (default: output extension; required for stdout)
   --text <string>         characters to compress
   --text-file <path>      Path of line separated character file to compress
   --code <string>         comma separated codepoints to compress
@@ -81,7 +83,13 @@ fontconv --ligature home,menu --remove-ligatures in.otf out.woff
 fontconv --ligature-file ligatures.lst in.otf out.woff
 fontconv --variation wght=700 in.ttf out.woff2
 fontconv --palette 1 in.ttf out.svg
+cat in.ttf | fontconv --text abcdef --format woff2 - - > out.woff2
 ```
+
+Input/output `-` mean stdin/stdout; the input format is sniffed from the bytes,
+and `--format` selects the output format (required for stdout, otherwise it
+overrides the output extension). Selector files (`--text-file` etc.) cannot be
+`-`.
 
 `codepoints.lst`
 
@@ -105,8 +113,24 @@ fontconv --palette 1 in.ttf out.svg
 
 Binary outputs inject cmap format 14 and COLR/CPAL tables into the written font
 with glyph ids remapped to the subset; IVD variant and COLR layer glyphs are
-included in the subset. `.ttf` outlines are converted from CFF to glyf (cubic
-curves approximated by quadratics).
+included in the subset. The COLR table is rebuilt from only the paints the
+subset can reach, so a one-glyph subset does not carry the whole color table or
+stale glyph ids. `.ttf` outlines are converted from CFF to glyf (cubic curves
+approximated by quadratics); `.woff2` keeps the source outline flavour (glyf
+stays glyf, CFF stays CFF).
+
+Source metadata is preserved in binary output: OS/2 (weight, fsType embedding
+licence, panose, vendor, typo/win metrics), the name table verbatim with its
+ltag, head revision/dates/macStyle, hhea metrics, post underline/italic, and
+meta/gasp. Only subset-dependent fields change (OS/2 first/last char index, hhea
+numberOfHMetrics, head bounding box, and weight class/macStyle when a
+`variation` instance is baked). Tables that reference glyph ids or variation
+axes the subset no longer has (GPOS, GDEF, STAT, vertical metrics, hinting) are
+not carried over.
+
+Full conversions of large fonts evict each glyph's cached outline data as it is
+encoded/rendered, so peak memory stays well below holding every glyph's points
+and path commands at once.
 
 Not applicable: `viewBox`, `metrics`, `width`, `height`, `glyphHeight`, and
 `translateY` are single-glyph SVG options in @marmooo/ttf2svg; fontconv has no
