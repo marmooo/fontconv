@@ -1,8 +1,21 @@
-function* parseCoverageFormat1(subtable, reverseGlyphIndexMap) {
+import type { FontObject, GsubSubtable } from "./types.ts";
+
+export interface Ligature {
+  name: string;
+  sub: number[];
+  by: number;
+}
+
+type ReverseGlyphIndexMap = Record<number, string>;
+
+function* parseCoverageFormat1(
+  subtable: GsubSubtable,
+  reverseGlyphIndexMap: ReverseGlyphIndexMap,
+): Generator<Ligature> {
   if (!subtable.ligatureSets) return;
   for (let i = 0; i < subtable.ligatureSets.length; i++) {
     for (const ligature of subtable.ligatureSets[i]) {
-      const initialIndex = subtable.coverage.glyphs[i];
+      const initialIndex = subtable.coverage!.glyphs![i];
       const coverage1 = reverseGlyphIndexMap[initialIndex];
       const components = ligature.components.map((component) => {
         const codePoint = reverseGlyphIndexMap[component];
@@ -17,10 +30,13 @@ function* parseCoverageFormat1(subtable, reverseGlyphIndexMap) {
   }
 }
 
-function* parseCoverageFormat2(subtable, reverseGlyphIndexMap) {
+function* parseCoverageFormat2(
+  subtable: GsubSubtable,
+  reverseGlyphIndexMap: ReverseGlyphIndexMap,
+): Generator<Ligature> {
   if (!subtable.ligatureSets) return;
-  const coverage2 = [];
-  subtable.coverage.ranges.forEach((coverage) => {
+  const coverage2: number[] = [];
+  subtable.coverage!.ranges!.forEach((coverage) => {
     for (let c = coverage.start; c <= coverage.end; c++) {
       coverage2.push(c);
     }
@@ -43,11 +59,11 @@ function* parseCoverageFormat2(subtable, reverseGlyphIndexMap) {
 
 // https://github.com/opentypejs/opentype.js/issues/384
 // https://jsfiddle.net/nvbajtmo/
-export function* parseLigatures(font) {
+export function* parseLigatures(font: FontObject): Generator<Ligature> {
   const gsub = font.tables.gsub;
   if (!gsub) return;
   const glyphIndexMap = font.tables.cmap.glyphIndexMap;
-  const reverseGlyphIndexMap = {};
+  const reverseGlyphIndexMap: ReverseGlyphIndexMap = {};
   Object.keys(glyphIndexMap).forEach((codePoint) => {
     const value = glyphIndexMap[codePoint];
     reverseGlyphIndexMap[value] = codePoint;
@@ -65,10 +81,13 @@ export function* parseLigatures(font) {
   }
 }
 
-export function getLigatureMap(font, key) {
-  const map = {};
+export function getLigatureMap(
+  font: FontObject,
+  key: keyof Ligature,
+): Record<string, Ligature> {
+  const map: Record<string, Ligature> = {};
   for (const ligature of parseLigatures(font)) {
-    map[ligature[key]] = ligature;
+    map[String(ligature[key])] = ligature;
   }
   return map;
 }

@@ -1,4 +1,4 @@
-import * as fontconv from "./mod.js";
+import * as fontconv from "./src/mod.ts";
 import { assertEquals, assertExists } from "@std/assert";
 
 // async function generateTestFile() {
@@ -17,14 +17,20 @@ import { assertEquals, assertExists } from "@std/assert";
 //   Deno.writeFileSync("fixtures/format-check.woff2", woff2);
 // }
 
-async function getName(uint8Array, code) {
+async function getName(
+  uint8Array: Uint8Array | string,
+  code: string | number,
+) {
   const font = await fontconv.getFont(uint8Array);
   const glyphIndex = font.encoding.cmap.glyphIndexMap[Number(code)];
   const glyph = font.glyphs.get(glyphIndex.toString());
   return glyph.name;
 }
 
-async function getLigature(uint8Array, code) {
+async function getLigature(
+  uint8Array: Uint8Array | string,
+  code: string | number,
+) {
   const font = await fontconv.getFont(uint8Array);
   const glyphIndex = font.encoding.cmap.glyphIndexMap[Number(code)];
   const ligatureMap = fontconv.getLigatureMap(font, "by");
@@ -118,7 +124,7 @@ Deno.test("Options check1", async () => {
   const font1 = Deno.readFileSync("fixtures/bootstrap-icons.woff2");
   const name = "alarm";
   const code = "0xf102";
-  const text = String.fromCharCode(code);
+  const text = String.fromCharCode(Number(code));
   const ttf1 = await fontconv.convert(font1, ".ttf", { code });
   assertEquals(await getName(ttf1, code), name);
   const ttf2 = await fontconv.convert(font1, ".ttf", { text });
@@ -215,7 +221,7 @@ Deno.test("IVD check", async () => {
   assertEquals(entries[0].base, 0x41);
   assertEquals(entries[0].vs, 0xFE00);
   const font = await fontconv.getFont(new Uint8Array(ttf));
-  assert(font.glyphs.get(entries[0].glyphID).path.commands.length > 0);
+  assert(font.glyphs.get(entries[0].glyphID).path.commands!.length > 0);
   const woff2 = await fontconv.convert(file, ".woff2", { text: "A" });
   const roundtrip = await fontconv.convert(woff2, ".otf", { text: "A" });
   assertEquals(collectIvdEntries(new Uint8Array(roundtrip)).length, 1);
@@ -265,9 +271,9 @@ Deno.test("COLR check", async () => {
   assert(svgPalette.includes("fill=") || svgPalette.includes("fill:"));
   await assertRejects(() => fontconv.convert(file, ".svg", { palette: 99 }));
   // Binary output keeps color via injected COLR/CPAL tables.
-  const tableTags = (bytes) => {
+  const tableTags = (bytes: Uint8Array) => {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const tags = [];
+    const tags: string[] = [];
     for (let i = 0; i < view.getUint16(4, false); i++) {
       const o = 12 + i * 16;
       tags.push(
@@ -276,20 +282,20 @@ Deno.test("COLR check", async () => {
     }
     return tags;
   };
-  for (const format of [".ttf", ".otf"]) {
+  for (const format of [".ttf", ".otf"] as const) {
     const binary = new Uint8Array(
       await fontconv.convert(file, format, { text: "A" }),
     );
     const tags = tableTags(binary);
     assert(tags.includes("COLR") && tags.includes("CPAL"), format);
     const font = await fontconv.getFont(binary);
-    assertEquals(font.tables.colr.baseGlyphRecords.length, 1);
+    assertEquals(font.tables.colr!.baseGlyphRecords.length, 1);
     const base = font.charToGlyph("A");
-    assertEquals(font.tables.colr.baseGlyphRecords[0].glyphID, base.index);
+    assertEquals(font.tables.colr!.baseGlyphRecords[0].glyphID, base.index);
     // Layer glyphs joined the subset.
-    assertEquals(font.tables.colr.layerRecords.length, 3);
+    assertEquals(font.tables.colr!.layerRecords.length, 3);
     assertEquals(
-      font.tables.colr.layerRecords.map((layer) =>
+      font.tables.colr!.layerRecords.map((layer) =>
         font.glyphs.get(layer.glyphID).name
       ),
       ["A.layer1", "A.layer2", "A.layer3"],
@@ -308,8 +314,8 @@ Deno.test("COLR check", async () => {
     new Uint8Array(await fontconv.convert(file, ".ttf", { text: "A" })),
   );
   assert(
-    JSON.stringify(fontPalette1.tables.cpal.colorRecordIndices) !==
-      JSON.stringify(fontPalette0.tables.cpal.colorRecordIndices),
+    JSON.stringify(fontPalette1.tables.cpal!.colorRecordIndices) !==
+      JSON.stringify(fontPalette0.tables.cpal!.colorRecordIndices),
   );
   await assertRejects(() => fontconv.convert(file, ".ttf", { palette: 99 }));
   // WOFF2 roundtrip keeps color; otf2ttf too.
@@ -340,19 +346,26 @@ Deno.test("removeNotdef and inapplicable options", async () => {
   );
 });
 
+// dnt's Node shim has no Deno.Command.
+type DenoCommandCtor = new (
+  command: string,
+  options: { args: string[] },
+) => { output(): Promise<{ success: boolean }> };
+const DenoCommand = (Deno as unknown as { Command?: DenoCommandCtor })
+  .Command;
+
 Deno.test({
   name: "CLI variation",
-  // dnt's Node shim has no Deno.Command.
-  ignore: typeof Deno.Command !== "function",
+  ignore: typeof DenoCommand !== "function",
   fn: async () => {
     const out = await Deno.makeTempFile({ suffix: ".ttf" });
-    const command = new Deno.Command(Deno.execPath(), {
+    const command = new DenoCommand!(Deno.execPath(), {
       args: [
         "run",
         "-A",
         "--min-dep-age",
         "0",
-        "cli.js",
+        "src/cli.ts",
         "--text",
         "a",
         "--variation",

@@ -1,51 +1,102 @@
-import { getLigatureMap } from "./ligature.js";
+import { getLigatureMap } from "./ligature.ts";
+import type { Ligature } from "./ligature.ts";
+// @ts-expect-error: wawoff2 ships no types
 import { compress, decompress } from "wawoff2";
-import opentype from "opentype.js";
-const { Font, Glyph, parse } = opentype;
+// @types/opentype.js is still 1.3.x (pre-2.0 names/variation),
+// so the import is cast to the local shapes in types.ts.
+// @ts-expect-error: opentype.js ships no types
+import opentypeImport from "opentype.js";
 import {
   collectIvdEntries,
   filterGlyphs,
   font2svgFont,
   parseVariation,
 } from "@marmooo/ttf2svg";
+import type { IvdEntry, VariationCoords } from "@marmooo/ttf2svg";
+// @ts-expect-error: svg2ttf ships no types
 import svg2ttf from "svg2ttf";
+// @ts-expect-error: ttf2eot ships no types
 import ttf2eot from "ttf2eot";
+// @ts-expect-error: ttf2woff ships no types
 import ttf2woff from "ttf2woff";
+import type { FontContent, FontGlyph, FontObject, Options } from "./types.ts";
+
+export type { Ligature } from "./ligature.ts";
+export type {
+  Font,
+  FontContent,
+  FontGlyph,
+  FontObject,
+  Glyph,
+  Options,
+  VariationCoords,
+} from "./types.ts";
+
+interface GlyphOptions {
+  name?: string;
+  unicode?: number;
+  advanceWidth: number;
+  path?: FontGlyph["path"];
+}
+
+const opentype = opentypeImport as {
+  Font: new (
+    options: {
+      familyName: string;
+      styleName: string;
+      unitsPerEm: number;
+      ascender: number;
+      descender: number;
+      glyphs: FontGlyph[];
+    },
+  ) => FontObject;
+  Glyph: new (options: GlyphOptions) => FontGlyph;
+  parse(buffer: ArrayBuffer): FontObject;
+};
+const { Font, Glyph, parse } = opentype;
+
+// Extra tables/glyph data injected into a written binary font.
+interface SfntExtra {
+  ivd?: { base: number; vs: number; gid: number }[];
+  colr?: Uint8Array;
+  cpal?: Uint8Array | null;
+  glyphNames?: (string | number | undefined)[];
+}
 // import ttf2woff2 from "npm:ttf2woff2@5.0.0";
 // import * as fonteditor from "npm:fonteditor-core@2.3.3"; // glyph names are lost
 
 export { getLigatureMap };
 
-export function isOTF(uint8Array) {
+export function isOTF(uint8Array: FontContent): boolean {
   return uint8Array[0] === 0x4F &&
     uint8Array[1] === 0x54 &&
     uint8Array[2] === 0x54 &&
     uint8Array[3] === 0x4F;
 }
 
-export function isTTF(uint8Array) {
+export function isTTF(uint8Array: FontContent): boolean {
   return uint8Array[0] === 0x00 &&
     uint8Array[1] === 0x01 &&
     uint8Array[2] === 0x00 &&
     uint8Array[3] === 0x00;
 }
 
-export function isEOT(uint8Array) {
+export function isEOT(uint8Array: FontContent): boolean {
   return uint8Array[34] === 0x4C && uint8Array[35] === 0x50;
 }
 
-export function isSVG(object) {
+export function isSVG(object: unknown): object is string {
   return typeof object === "string";
 }
 
-export function isWOFF(uint8Array) {
+export function isWOFF(uint8Array: FontContent): boolean {
   return uint8Array[0] === 0x77 &&
     uint8Array[1] === 0x4F &&
     uint8Array[2] === 0x46 &&
     uint8Array[3] === 0x46;
 }
 
-export function isWOFF2(uint8Array) {
+export function isWOFF2(uint8Array: FontContent): boolean {
   return uint8Array[0] === 0x77 &&
     uint8Array[1] === 0x4F &&
     uint8Array[2] === 0x46 &&
@@ -60,14 +111,17 @@ export function isWOFF2(uint8Array) {
 //   const ttfBuffer = new fonteditor.default.TTFWriter().write(ttfObj);
 //   return new Uint8Array(ttfBuffer);
 // }
-export function otf2ttf(otf, options = {}) {
+export function otf2ttf(
+  otf: Uint8Array,
+  options: Options = {},
+): Uint8Array {
   const opts = normalizeOptions(options, ".ttf");
   const buffer = new Uint8Array(otf);
   const font = parse(
     buffer.buffer.slice(
       buffer.byteOffset,
       buffer.byteOffset + buffer.byteLength,
-    ),
+    ) as ArrayBuffer,
   );
   applyVariation(font, opts);
   return convertBinary(font, buffer, ".ttf", opts);
@@ -80,13 +134,15 @@ export function otf2ttf(otf, options = {}) {
 //   return new Uint8Array(ttfBuffer);
 // }
 
-export async function getFont(fontContent) {
+export async function getFont(
+  fontContent: FontContent,
+): Promise<FontObject> {
   if (isSVG(fontContent)) {
     const ttf = svg2ttf(fontContent);
-    return parse(ttf.buffer.buffer);
+    return parse(ttf.buffer.buffer as ArrayBuffer);
   } else if (isWOFF2(fontContent)) {
     const data = await decompress(fontContent);
-    return parse(Uint8Array.from(data).buffer);
+    return parse(Uint8Array.from(data).buffer as ArrayBuffer);
   } else if (isEOT(fontContent)) {
     // const ttf = eot2ttf(fontContent);
     // return parse(ttf.buffer);
@@ -98,7 +154,7 @@ export async function getFont(fontContent) {
       fontContent.buffer.slice(
         fontContent.byteOffset,
         fontContent.byteOffset + fontContent.byteLength,
-      ),
+      ) as ArrayBuffer,
     );
   }
 }
@@ -107,12 +163,17 @@ export async function getFont(fontContent) {
 // parsing in ttf2svg. WOFF tables are compressed, so only
 // TTF/OTF input (and WOFF2 after decompression) provides them;
 // WOFF input still gets COLRv0 via opentype.js, but no IVD.
-async function getFontAndBuffer(fontContent) {
+async function getFontAndBuffer(
+  fontContent: FontContent,
+): Promise<{ font: FontObject; buffer: Uint8Array | undefined }> {
   if (isWOFF2(fontContent)) {
     const data = Uint8Array.from(await decompress(fontContent));
     return {
       font: parse(
-        data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength),
+        data.buffer.slice(
+          data.byteOffset,
+          data.byteOffset + data.byteLength,
+        ) as ArrayBuffer,
       ),
       buffer: data,
     };
@@ -127,15 +188,15 @@ async function getFontAndBuffer(fontContent) {
 
 // ttf2svg 0.3 no longer emits glyph-name; svg2ttf needs it to keep
 // glyph names (and ligature names) in the generated TTF.
-function svgWithGlyphNames(font, svg) {
-  const names = new Map();
+function svgWithGlyphNames(font: FontObject, svg: string): string {
+  const names = new Map<string, string>();
   for (const glyph of Object.values(font.glyphs.glyphs)) {
     if (glyph.unicode != null && typeof glyph.name === "string" && glyph.name) {
       names.set(String.fromCodePoint(glyph.unicode), glyph.name);
     }
   }
-  const ligatureNames = new Set();
-  const ligatureUnicodes = new Set();
+  const ligatureNames = new Set<string>();
+  const ligatureUnicodes = new Set<string>();
   for (const ligature of Object.values(getLigatureMap(font, "by"))) {
     ligatureNames.add(ligature.name);
     const glyph = font.glyphs.get(ligature.by);
@@ -152,15 +213,18 @@ function svgWithGlyphNames(font, svg) {
       ligatureUnicodes.add(String.fromCodePoint(glyph.unicode));
     }
   }
-  const escapeAttr = (value) =>
+  const escapeAttr = (value: string) =>
     value.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
   return svg.replace(
     /<glyph unicode="([^"]*)"/g,
-    (match, unicode) => {
+    (match: string, unicode: string) => {
       const decoded = unicode
         .replaceAll("&quot;", '"')
         .replaceAll("&amp;", "&")
-        .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)));
+        .replace(
+          /&#(\d+);/g,
+          (_: string, code: string) => String.fromCodePoint(Number(code)),
+        );
       const name = names.get(decoded);
       return name
         ? `<glyph glyph-name="${escapeAttr(name)}" unicode="${unicode}"`
@@ -171,7 +235,7 @@ function svgWithGlyphNames(font, svg) {
     // horiz-adv-x (ttf2svg omits it when it equals unitsPerEm)
     // defeats that and duplicates ligature glyphs.
     /<glyph ([^>]*?)\/>/g,
-    (match, attrs) => {
+    (match: string, attrs: string) => {
       if (attrs.includes("horiz-adv-x=")) return match;
       // Only ligature glyphs and their unicode twins: giving every
       // glyph a width would also merge distinct empty glyphs.
@@ -180,9 +244,13 @@ function svgWithGlyphNames(font, svg) {
       const decoded = unicode
         ?.replaceAll("&quot;", '"')
         .replaceAll("&amp;", "&")
-        .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)));
-      return ligatureNames.has(name) || ligatureNames.has(unicode) ||
-          ligatureUnicodes.has(decoded)
+        .replace(
+          /&#(\d+);/g,
+          (_: string, code: string) => String.fromCodePoint(Number(code)),
+        );
+      return (name !== undefined && ligatureNames.has(name)) ||
+          (unicode !== undefined && ligatureNames.has(unicode)) ||
+          (decoded !== undefined && ligatureUnicodes.has(decoded))
         ? `<glyph ${attrs} horiz-adv-x="${font.unitsPerEm}"/>`
         : match;
     },
@@ -194,10 +262,14 @@ function svgWithGlyphNames(font, svg) {
 // outlines; a .ttf output swaps the CFF table for glyf/loca
 // converted from the same glyph paths, so glyph ids (and the
 // injected tables) stay valid across every binary format.
-function sfntBinary(font, format, extra = {}) {
-  let binary = new Uint8Array(font.toArrayBuffer());
-  const replacements = new Map();
-  let magic;
+function sfntBinary(
+  font: FontObject,
+  format: string,
+  extra: SfntExtra = {},
+): Uint8Array {
+  let binary: Uint8Array = new Uint8Array(font.toArrayBuffer());
+  const replacements = new Map<string, Uint8Array | null>();
+  let magic: number | undefined;
   if (format === ".ttf" && isOTF(binary)) {
     const glyf = cffToGlyf(font, binary, extra.glyphNames);
     replacements.set("CFF ", null);
@@ -208,7 +280,7 @@ function sfntBinary(font, format, extra = {}) {
     replacements.set("post", glyf.post);
     magic = 0x00010000;
   }
-  if (extra.ivd?.length > 0) {
+  if (extra.ivd && extra.ivd.length > 0) {
     const cmap = extractTable(binary, "cmap");
     if (cmap) replacements.set("cmap", cmapWithFormat14(cmap, extra.ivd));
   }
@@ -220,7 +292,11 @@ function sfntBinary(font, format, extra = {}) {
   return binary;
 }
 
-async function convertFormat(font, format, extra = {}) {
+async function convertFormat(
+  font: FontObject,
+  format: string,
+  extra: SfntExtra = {},
+): Promise<Uint8Array> {
   const binary = sfntBinary(font, format, extra);
   switch (format) {
     case ".otf":
@@ -243,8 +319,13 @@ async function convertFormat(font, format, extra = {}) {
 // Shared binary-output path for convert() and otf2ttf(): subset,
 // include IVD variant and COLR layer glyphs as extra glyphs,
 // then inject cmap14 / COLR / CPAL with remapped glyph ids.
-function prepareBinary(font, buffer, _format, options) {
-  const glyphs = filterGlyphs(font, options);
+function prepareBinary(
+  font: FontObject,
+  buffer: Uint8Array | undefined,
+  _format: string,
+  options: Options,
+): { tempFont: FontObject; extra: SfntExtra } {
+  const glyphs = filterGlyphs(font, options) as FontGlyph[];
   if (glyphs.length < 1) {
     throw new Error(
       `No glyphs found for the given options: ${JSON.stringify(options)}`,
@@ -265,7 +346,7 @@ function prepareBinary(font, buffer, _format, options) {
   );
   // Source glyph id -> written glyph id. Selected glyphs win
   // over clones of the same source glyph.
-  const idMap = new Map([[0, 0]]);
+  const idMap = new Map<number, number>([[0, 0]]);
   glyphOrder.forEach((glyph, i) => {
     const source = glyph.sourceGlyphIndex ?? glyph.index;
     if (source !== undefined && !idMap.has(source)) {
@@ -277,7 +358,7 @@ function prepareBinary(font, buffer, _format, options) {
   const ivd = entries.map((entry) => ({
     base: entry.base,
     vs: entry.vs,
-    gid: 1 + prepended + glyphs.length + entry.variantIndex,
+    gid: 1 + prepended + glyphs.length + entry.variantIndex!,
   }));
   const tables = color.build ? color.build(idMap) : {};
   return {
@@ -292,21 +373,28 @@ function prepareBinary(font, buffer, _format, options) {
   };
 }
 
-function convertBinary(font, buffer, format, options) {
+function convertBinary(
+  font: FontObject,
+  buffer: Uint8Array | undefined,
+  format: string,
+  options: Options,
+): Uint8Array {
   const { tempFont, extra } = prepareBinary(font, buffer, format, options);
   return sfntBinary(tempFont, format, extra);
 }
 
-export function getNameMap(font) {
-  const map = {};
+export function getNameMap(
+  font: FontObject,
+): Record<string, number | undefined> {
+  const map: Record<string, number | undefined> = {};
   for (const glyph of Object.values(font.glyphs.glyphs)) {
-    map[glyph.name] = glyph.index;
+    map[String(glyph.name)] = glyph.index;
   }
   return map;
 }
 
 // opentype.js 2.0: names are grouped by platform, then field, then language.
-function nameValue(font, field) {
+function nameValue(font: FontObject, field: string): string | undefined {
   for (const platform of Object.values(font.names ?? {})) {
     const value = platform?.[field];
     if (value) return value.en ?? Object.values(value)[0];
@@ -314,7 +402,11 @@ function nameValue(font, field) {
   return undefined;
 }
 
-function createTemporaryFont(font, glyphs, options = {}) {
+function createTemporaryFont(
+  font: FontObject,
+  glyphs: FontGlyph[],
+  options: Options = {},
+): FontObject {
   const notdefGlyph = font.glyphs.get(0);
   notdefGlyph.name = ".notdef";
 
@@ -344,19 +436,24 @@ function createTemporaryFont(font, glyphs, options = {}) {
   return tmpFont;
 }
 
-function createLigaturesFont(font, glyphs, options = {}, variantGlyphs = []) {
+function createLigaturesFont(
+  font: FontObject,
+  glyphs: FontGlyph[],
+  options: Options = {},
+  variantGlyphs: FontGlyph[] = [],
+): { font: FontObject; glyphOrder: FontGlyph[] } {
   const ligatureMap = getLigatureMap(font, "by");
   // SVG fonts duplicate a ligature glyph next to its unicode glyph;
   // match those by glyph name when the index does not line up.
-  const ligatureByName = {};
+  const ligatureByName: Record<string, Ligature> = {};
   for (const ligature of Object.values(ligatureMap)) {
     const target = font.glyphs.get(ligature.by);
     if (target?.name) ligatureByName[target.name] = ligature;
   }
-  const ligatureFor = (glyph) =>
-    ligatureMap[glyph.index] ??
+  const ligatureFor = (glyph: FontGlyph): Ligature | undefined =>
+    ligatureMap[String(glyph.index)] ??
       (glyph.name ? ligatureByName[glyph.name] : undefined);
-  const charSet = new Set();
+  const charSet = new Set<string>();
   for (const glyph of glyphs) {
     const ligature = ligatureFor(glyph);
     if (ligature) {
@@ -372,17 +469,17 @@ function createLigaturesFont(font, glyphs, options = {}, variantGlyphs = []) {
     if (charSet.has(char)) charSet.delete(char);
   });
 
-  const ligatureGlyphs = [];
+  const ligatureGlyphs: FontGlyph[] = [];
   charSet.forEach((char) => {
     const unicode = char.codePointAt(0);
-    const glyphIndex = font.encoding.cmap.glyphIndexMap[unicode];
-    const glyph = font.glyphs.get(glyphIndex);
+    const glyphIndex = font.encoding.cmap.glyphIndexMap[unicode!];
+    const glyph = font.glyphs.get(glyphIndex as number);
     ligatureGlyphs.push(glyph);
   });
   const newGlyphs = [...ligatureGlyphs, ...glyphs, ...variantGlyphs];
   const tmpFont = createTemporaryFont(font, newGlyphs, options);
 
-  const charMap = {};
+  const charMap: Record<string, number> = {};
   newGlyphs.forEach((glyph, index) => {
     const char = glyph.unicode == null
       ? ""
@@ -408,7 +505,12 @@ function createLigaturesFont(font, glyphs, options = {}, variantGlyphs = []) {
 // Returns { font, glyphOrder }: glyphOrder[i] is the glyph at
 // glyph id i + 1 in the written font (0 is .notdef), so IVD
 // variant glyphs can be mapped to their new ids for cmap14.
-function createFont(font, glyphs, options, variantGlyphs = []) {
+function createFont(
+  font: FontObject,
+  glyphs: FontGlyph[],
+  options: Options,
+  variantGlyphs: FontGlyph[] = [],
+): { font: FontObject; glyphOrder: FontGlyph[] } {
   if (options.removeLigatures) {
     const glyphOrder = [...glyphs, ...variantGlyphs];
     return {
@@ -443,9 +545,9 @@ const SINGLE_GLYPH_OPTIONS = [
   "height",
   "glyphHeight",
   "translateY",
-];
+] as const;
 
-function normalizeOptions(options, format) {
+function normalizeOptions(options: Options, format: string): Options {
   const opts = { ...options };
   // Historical spelling in fontconv tests/callers.
   if (opts.removeNotDef !== undefined && opts.removeNotdef === undefined) {
@@ -465,7 +567,7 @@ function normalizeOptions(options, format) {
 // Select the variation instance on the parsed font (same rules
 // as ttf2svg: unknown axis / non-variable font throw, values
 // clamp, unspecified axes reset to defaults).
-function applyVariation(font, options) {
+function applyVariation(font: FontObject, options: Options): void {
   if (!options.variation) return;
   const coords = typeof options.variation === "string"
     ? parseVariation(options.variation)
@@ -477,7 +579,7 @@ function applyVariation(font, options) {
   }
   const axes = font.tables.fvar.axes;
   const byTag = new Map(axes.map((axis) => [axis.tag.trim(), axis]));
-  const full = {};
+  const full: VariationCoords = {};
   for (const axis of axes) full[axis.tag] = axis.defaultValue;
   for (const [tag, value] of Object.entries(coords)) {
     const axis = byTag.get(tag.trim());
@@ -499,23 +601,34 @@ function applyVariation(font, options) {
 // Bake the selected instance into a glyph about to be written:
 // glyph.path alone ignores variation, the transformed glyph
 // carries the instance outline and advance width.
-function bakeVariation(font, glyph, options) {
+function bakeVariation(
+  font: FontObject,
+  glyph: FontGlyph,
+  options: Options,
+): void {
   if (!options.variation || !font.variation) return;
   const key = JSON.stringify(font.variation.get());
   if (glyph.variationBaked === key) return;
   glyph.variationBaked = key;
   glyph.path; // ensure points are loaded for gvar interpolation
   const varied = font.variation.getTransform(glyph, font.variation.get());
-  glyph.path = varied.path;
+  glyph.path = varied.path as FontGlyph["path"];
   glyph.advanceWidth = varied.advanceWidth;
 }
 
 // IVD entries whose base glyph is selected, with cloned variant
 // glyphs (unicode cleared so the writer cmap keeps mapping the
 // base codepoint to the base glyph).
-function ivdVariantGlyphs(font, buffer, glyphs, options) {
+type IvdVariantEntry = IvdEntry & { variantIndex?: number };
+
+function ivdVariantGlyphs(
+  font: FontObject,
+  buffer: Uint8Array | undefined,
+  glyphs: FontGlyph[],
+  options: Options,
+): { entries: IvdVariantEntry[]; variantGlyphs: FontGlyph[] } {
   if (!buffer || options.removeIvd) return { entries: [], variantGlyphs: [] };
-  let all;
+  let all: IvdVariantEntry[];
   try {
     all = collectIvdEntries(buffer);
   } catch {
@@ -525,8 +638,8 @@ function ivdVariantGlyphs(font, buffer, glyphs, options) {
     glyphs.map((glyph) => glyph.unicode).filter((cp) => cp != null),
   );
   const entries = all.filter((entry) => selected.has(entry.base));
-  const variantGlyphs = [];
-  const indexByGlyphID = new Map();
+  const variantGlyphs: FontGlyph[] = [];
+  const indexByGlyphID = new Map<number, number>();
   for (const entry of entries) {
     if (!indexByGlyphID.has(entry.glyphID)) {
       const source = font.glyphs.get(entry.glyphID);
@@ -540,7 +653,7 @@ function ivdVariantGlyphs(font, buffer, glyphs, options) {
       clone.sourceGlyphIndex = entry.glyphID;
       variantGlyphs.push(clone);
     }
-    entry.variantIndex = indexByGlyphID.get(entry.glyphID);
+    entry.variantIndex = indexByGlyphID.get(entry.glyphID)!;
   }
   return { entries, variantGlyphs };
 }
@@ -556,7 +669,7 @@ function ivdVariantGlyphs(font, buffer, glyphs, options) {
 // subset. Layer/variant glyphs are included in the subset as
 // extra glyphs so every referenced id exists.
 
-function checksum(bytes) {
+function checksum(bytes: Uint8Array): number {
   let sum = 0;
   for (let i = 0; i < bytes.length; i += 4) {
     let word = 0;
@@ -568,14 +681,20 @@ function checksum(bytes) {
   return sum;
 }
 
-function tableDirectory(binary) {
+interface TableRecord {
+  tag: string;
+  offset: number;
+  length: number;
+}
+
+function tableDirectory(binary: Uint8Array): TableRecord[] {
   const view = new DataView(
     binary.buffer,
     binary.byteOffset,
     binary.byteLength,
   );
   const numTables = view.getUint16(4, false);
-  const tables = [];
+  const tables: TableRecord[] = [];
   for (let i = 0; i < numTables; i++) {
     const o = 12 + i * 16;
     tables.push({
@@ -592,7 +711,10 @@ function tableDirectory(binary) {
   return tables;
 }
 
-function extractTable(binary, tag) {
+function extractTable(
+  binary: Uint8Array | undefined,
+  tag: string,
+): Uint8Array | null {
   if (!binary || binary.length < 12) return null;
   const table = tableDirectory(binary).find((t) => t.tag === tag);
   if (!table || table.offset + table.length > binary.length) return null;
@@ -600,9 +722,13 @@ function extractTable(binary, tag) {
 }
 
 // Rebuild an sfnt replacing/adding/removing (null) tables.
-function rebuildSfnt(binary, replacements, magic) {
+function rebuildSfnt(
+  binary: Uint8Array,
+  replacements: Map<string, Uint8Array | null>,
+  magic?: number,
+): Uint8Array {
   const existing = tableDirectory(binary);
-  const tables = [];
+  const tables: { tag: string; bytes: Uint8Array }[] = [];
   for (const table of existing) {
     if (replacements.has(table.tag)) {
       const bytes = replacements.get(table.tag);
@@ -618,7 +744,7 @@ function rebuildSfnt(binary, replacements, magic) {
   for (const [tag, bytes] of replacements) {
     if (bytes) tables.push({ tag, bytes });
   }
-  const align4 = (n) => (n + 3) & ~3;
+  const align4 = (n: number) => (n + 3) & ~3;
   let total = 12 + tables.length * 16;
   for (const table of tables) total += align4(table.bytes.length);
   const out = new Uint8Array(total);
@@ -632,7 +758,7 @@ function rebuildSfnt(binary, replacements, magic) {
   ov.setUint16(8, Math.log2(pow2), false);
   ov.setUint16(10, numTables * 16 - pow2 * 16, false);
   let pos = 12 + tables.length * 16;
-  let headPos;
+  let headPos: number | undefined;
   tables.forEach((table, i) => {
     const bytes = table.bytes;
     if (table.tag === "head") {
@@ -655,12 +781,15 @@ function rebuildSfnt(binary, replacements, magic) {
 
 // Append a cmap format 14 subtable mapping IVD sequences to the
 // variant glyph ids in the written font. entries: [{base, vs, gid}]
-function cmapWithFormat14(cmap, entries) {
+function cmapWithFormat14(
+  cmap: Uint8Array,
+  entries: { base: number; vs: number; gid: number }[],
+): Uint8Array {
   const view = new DataView(cmap.buffer, cmap.byteOffset, cmap.byteLength);
-  const u16 = (o) => view.getUint16(o, false);
-  const u32 = (o) => view.getUint32(o, false);
+  const u16 = (o: number) => view.getUint16(o, false);
+  const u32 = (o: number) => view.getUint32(o, false);
   const subCount = u16(2);
-  const subs = [];
+  const subs: { platform: number; encoding: number; bytes: Uint8Array }[] = [];
   for (let i = 0; i < subCount; i++) {
     const o = 4 + i * 8;
     const subOffset = u32(o + 4);
@@ -677,17 +806,20 @@ function cmapWithFormat14(cmap, entries) {
   if (subs.some((sub) => sub.platform === 0 && sub.encoding === 5)) {
     return cmap; // already has format 14
   }
-  const byVs = new Map();
+  const byVs = new Map<
+    number,
+    { base: number; vs: number; gid: number }[]
+  >();
   for (const entry of entries) {
     if (!byVs.has(entry.vs)) byVs.set(entry.vs, []);
-    byVs.get(entry.vs).push(entry);
+    byVs.get(entry.vs)!.push(entry);
   }
   const vsList = [...byVs.keys()].sort((a, b) => a - b);
   let fmt14Length = 10 + vsList.length * 11;
-  for (const vs of vsList) fmt14Length += 4 + byVs.get(vs).length * 5;
+  for (const vs of vsList) fmt14Length += 4 + byVs.get(vs)!.length * 5;
   const fmt14 = new Uint8Array(fmt14Length);
   const fv = new DataView(fmt14.buffer);
-  const u24 = (o, v) => {
+  const u24 = (o: number, v: number) => {
     fv.setUint8(o, (v >> 16) & 0xff);
     fv.setUint8(o + 1, (v >> 8) & 0xff);
     fv.setUint8(o + 2, v & 0xff);
@@ -698,7 +830,7 @@ function cmapWithFormat14(cmap, entries) {
   let recordOffset = 10;
   let dataOffset = 10 + vsList.length * 11;
   for (const vs of vsList) {
-    const list = byVs.get(vs).sort((a, b) => a.base - b.base);
+    const list = byVs.get(vs)!.sort((a, b) => a.base - b.base);
     u24(recordOffset, vs);
     fv.setUint32(recordOffset + 3, 0, false); // no default UVS table
     fv.setUint32(recordOffset + 7, dataOffset, false);
@@ -730,21 +862,46 @@ function cmapWithFormat14(cmap, entries) {
 
 // --- COLR analysis ----------------------------------------------
 
-function analyzeColr(buffer, selectedIds) {
+interface ColrHeader {
+  baseGlyphListOffset?: number;
+  layerListOffset?: number;
+  clipListOffset?: number;
+  varIndexMapOffset?: number;
+  itemVariationStoreOffset?: number;
+}
+
+interface ColrAnalysis {
+  colr: Uint8Array;
+  version: number;
+  v0: Map<number, { first: number; count: number }>;
+  layers: { glyphID: number; paletteIndex: number }[];
+  v1: Map<number, number>;
+  clips: { start: number; end: number; boxOffset: number }[];
+  header: ColrHeader;
+  baseIds: Set<number>;
+  needed: Set<number>;
+  paintGlyphFields: number[];
+}
+
+function analyzeColr(
+  buffer: Uint8Array,
+  selectedIds: number[],
+): ColrAnalysis | null {
   const colr = extractTable(buffer, "COLR");
   if (!colr || colr.length < 14) return null;
   const view = new DataView(colr.buffer, colr.byteOffset, colr.byteLength);
-  const u8 = (o) => view.getUint8(o);
-  const u16 = (o) => view.getUint16(o, false);
-  const u24 = (o) => (view.getUint8(o) << 16) | view.getUint16(o + 1, false);
-  const u32 = (o) => view.getUint32(o, false);
+  const u8 = (o: number) => view.getUint8(o);
+  const u16 = (o: number) => view.getUint16(o, false);
+  const u24 = (o: number) =>
+    (view.getUint8(o) << 16) | view.getUint16(o + 1, false);
+  const u32 = (o: number) => view.getUint32(o, false);
   const version = u16(0);
   const numBaseRecords = u16(2);
   const baseRecordsOffset = u32(4);
   const layerRecordsOffset = u32(8);
   const numLayerRecords = u16(12);
-  const v0 = new Map();
-  const layers = [];
+  const v0 = new Map<number, { first: number; count: number }>();
+  const layers: { glyphID: number; paletteIndex: number }[] = [];
   for (let i = 0; i < numLayerRecords; i++) {
     const o = layerRecordsOffset + i * 4;
     layers.push({ glyphID: u16(o), paletteIndex: u16(o + 2) });
@@ -753,10 +910,10 @@ function analyzeColr(buffer, selectedIds) {
     const o = baseRecordsOffset + i * 6;
     v0.set(u16(o), { first: u16(o + 2), count: u16(o + 4) });
   }
-  const v1 = new Map(); // glyphID -> paint offset in COLR table
-  const clips = []; // {start, end, boxOffset}
-  const layerPaints = [];
-  let header = {};
+  const v1 = new Map<number, number>(); // glyphID -> paint offset
+  const clips: { start: number; end: number; boxOffset: number }[] = [];
+  const layerPaints: number[] = [];
+  let header: ColrHeader = {};
   if (version >= 1 && colr.length >= 34) {
     header = {
       baseGlyphListOffset: u32(14),
@@ -798,15 +955,15 @@ function analyzeColr(buffer, selectedIds) {
       }
     }
   }
-  const hasColor = (id) => v0.has(id) || v1.has(id);
+  const hasColor = (id: number) => v0.has(id) || v1.has(id);
   const baseIds = new Set(selectedIds.filter(hasColor));
-  const needed = new Set();
-  const paintGlyphFields = []; // offsets of glyphID fields to patch
-  const visitedPaints = new Set();
-  const visitedBases = new Set();
+  const needed = new Set<number>();
+  const paintGlyphFields: number[] = []; // glyphID fields to patch
+  const visitedPaints = new Set<number>();
+  const visitedBases = new Set<number>();
   const baseQueue = [...baseIds];
   while (baseQueue.length) {
-    const base = baseQueue.pop();
+    const base = baseQueue.pop()!;
     if (visitedBases.has(base)) continue;
     visitedBases.add(base);
     const range = v0.get(base);
@@ -821,7 +978,7 @@ function analyzeColr(buffer, selectedIds) {
     if (paintOffset === undefined) continue;
     const stack = [paintOffset];
     while (stack.length) {
-      const offset = stack.pop();
+      const offset = stack.pop()!;
       if (offset <= 0 || offset >= colr.length || visitedPaints.has(offset)) {
         continue;
       }
@@ -869,7 +1026,10 @@ function analyzeColr(buffer, selectedIds) {
   };
 }
 
-function buildCpal(cpal, palette) {
+function buildCpal(
+  cpal: Uint8Array | null,
+  palette: number | undefined,
+): Uint8Array | null {
   if (!cpal) return null;
   const out = cpal.slice();
   if (palette === undefined) return out;
@@ -890,7 +1050,12 @@ function buildCpal(cpal, palette) {
   return out;
 }
 
-function buildColrTables(buffer, analysis, idMap, palette) {
+function buildColrTables(
+  buffer: Uint8Array,
+  analysis: ColrAnalysis,
+  idMap: Map<number, number>,
+  palette: number | undefined,
+): { colr?: Uint8Array; cpal?: Uint8Array | null } {
   const cpal = buildCpal(extractTable(buffer, "CPAL"), palette);
   if (!cpal) {
     console.warn("fontconv: COLR without CPAL; color is lost");
@@ -899,12 +1064,12 @@ function buildColrTables(buffer, analysis, idMap, palette) {
   const { colr, version, v0, layers, v1, clips, header, baseIds } = analysis;
   const bases = [...baseIds].filter((id) => idMap.has(id));
   const v0Bases = bases.filter((id) => v0.has(id))
-    .sort((a, b) => idMap.get(a) - idMap.get(b));
+    .sort((a, b) => idMap.get(a)! - idMap.get(b)!);
   const v1Bases = bases.filter((id) => v1.has(id))
-    .sort((a, b) => idMap.get(a) - idMap.get(b));
-  const layerRecords = [];
+    .sort((a, b) => idMap.get(a)! - idMap.get(b)!);
+  const layerRecords: { glyphID: number; paletteIndex: number }[] = [];
   const v0Records = v0Bases.map((id) => {
-    const range = v0.get(id);
+    const range = v0.get(id)!;
     const first = layerRecords.length;
     for (const layer of layers.slice(range.first, range.first + range.count)) {
       layerRecords.push({
@@ -912,7 +1077,7 @@ function buildColrTables(buffer, analysis, idMap, palette) {
         paletteIndex: layer.paletteIndex,
       });
     }
-    return { glyphID: idMap.get(id), first, count: range.count };
+    return { glyphID: idMap.get(id)!, first, count: range.count };
   });
   // A subset with only COLRv0 bases must not claim version 1:
   // renderers prefer the v1 list and would draw those glyphs
@@ -924,10 +1089,10 @@ function buildColrTables(buffer, analysis, idMap, palette) {
   const baseListSize = outVersion >= 1 && v1Bases.length
     ? 4 + v1Bases.length * 6
     : 0;
-  const clipEntries = [];
+  const clipEntries: { id: number; boxOffset: number }[] = [];
   if (outVersion >= 1) {
     for (const id of v1Bases) {
-      let boxOffset;
+      let boxOffset: number | undefined;
       for (const clip of clips) {
         if (id >= clip.start && id <= clip.end) boxOffset = clip.boxOffset;
       }
@@ -994,8 +1159,8 @@ function buildColrTables(buffer, analysis, idMap, palette) {
       view.setUint32(baseListPos, v1Bases.length, false);
       v1Bases.forEach((id, i) => {
         const o = baseListPos + 4 + i * 6;
-        view.setUint16(o, idMap.get(id), false);
-        view.setUint32(o + 2, copiedStart + v1.get(id) - baseListPos, false);
+        view.setUint16(o, idMap.get(id)!, false);
+        view.setUint32(o + 2, copiedStart + v1.get(id)! - baseListPos, false);
       });
     }
     if (clipListSize) {
@@ -1003,8 +1168,8 @@ function buildColrTables(buffer, analysis, idMap, palette) {
       view.setUint32(clipListPos + 1, clipEntries.length, false);
       clipEntries.forEach((entry, i) => {
         const o = clipListPos + 5 + i * 7;
-        view.setUint16(o, idMap.get(entry.id), false);
-        view.setUint16(o + 2, idMap.get(entry.id), false);
+        view.setUint16(o, idMap.get(entry.id)!, false);
+        view.setUint16(o + 2, idMap.get(entry.id)!, false);
         const box = copiedStart + entry.boxOffset - clipListPos;
         view.setUint8(o + 4, (box >> 16) & 0xff);
         view.setUint16(o + 5, box & 0xffff, false);
@@ -1016,8 +1181,13 @@ function buildColrTables(buffer, analysis, idMap, palette) {
 
 // COLRv0 fallback when raw bytes are unavailable (WOFF input):
 // rebuild COLR/CPAL from the records opentype.js parsed.
-function buildColrTablesFromFont(font, baseIds, idMap, palette) {
-  const colr = font.tables.colr;
+function buildColrTablesFromFont(
+  font: FontObject,
+  baseIds: Set<number>,
+  idMap: Map<number, number>,
+  palette: number | undefined,
+): { colr?: Uint8Array; cpal?: Uint8Array | null } {
+  const colr = font.tables.colr!;
   const cpalTable = font.tables.cpal;
   if (!cpalTable) {
     console.warn("fontconv: COLR without CPAL; color is lost");
@@ -1027,10 +1197,10 @@ function buildColrTablesFromFont(font, baseIds, idMap, palette) {
     colr.baseGlyphRecords.map((r) => [r.glyphID, r]),
   );
   const bases = [...baseIds].filter((id) => records.has(id) && idMap.has(id))
-    .sort((a, b) => idMap.get(a) - idMap.get(b));
-  const layerRecords = [];
+    .sort((a, b) => idMap.get(a)! - idMap.get(b)!);
+  const layerRecords: { glyphID: number; paletteIndex: number }[] = [];
   const baseRecords = bases.map((id) => {
-    const record = records.get(id);
+    const record = records.get(id)!;
     const first = layerRecords.length;
     for (
       const layer of colr.layerRecords.slice(
@@ -1043,7 +1213,7 @@ function buildColrTablesFromFont(font, baseIds, idMap, palette) {
         paletteIndex: layer.paletteIndex,
       });
     }
-    return { glyphID: idMap.get(id), first, count: record.numLayers };
+    return { glyphID: idMap.get(id)!, first, count: record.numLayers };
   });
   const colrBytes = new Uint8Array(
     14 + baseRecords.length * 6 + layerRecords.length * 4,
@@ -1089,18 +1259,27 @@ function buildColrTablesFromFont(font, baseIds, idMap, palette) {
 // Extra glyphs COLR rendering needs (layer / PaintGlyph /
 // PaintColrGlyph targets not already selected), plus a builder
 // for the remapped COLR/CPAL tables.
-function colorGlyphs(font, buffer, glyphs, options) {
+type ColrBuild = (
+  idMap: Map<number, number>,
+) => { colr?: Uint8Array; cpal?: Uint8Array | null };
+
+function colorGlyphs(
+  font: FontObject,
+  buffer: Uint8Array | undefined,
+  glyphs: FontGlyph[],
+  options: Options,
+): { clones: FontGlyph[]; build: ColrBuild | null } {
   if (options.removeColor) return { clones: [], build: null };
   const selectedIds = glyphs.map((glyph) => glyph.index)
-    .filter((id) => id !== undefined);
+    .filter((id): id is number => id !== undefined);
   const selected = new Set(selectedIds);
-  let needed;
-  let build;
+  let needed: Set<number>;
+  let build: ColrBuild;
   const analysis = buffer ? analyzeColr(buffer, selectedIds) : null;
   if (analysis) {
     needed = analysis.needed;
     build = (idMap) =>
-      buildColrTables(buffer, analysis, idMap, options.palette);
+      buildColrTables(buffer!, analysis, idMap, options.palette);
   } else if (font.tables.colr?.baseGlyphRecords?.length) {
     const records = new Map(
       font.tables.colr.baseGlyphRecords.map((r) => [r.glyphID, r]),
@@ -1114,9 +1293,9 @@ function colorGlyphs(font, buffer, glyphs, options) {
     }
     needed = new Set();
     for (const id of baseIds) {
-      const record = records.get(id);
+      const record = records.get(id)!;
       for (
-        const layer of font.tables.colr.layerRecords.slice(
+        const layer of font.tables.colr!.layerRecords.slice(
           record.firstLayerIndex,
           record.firstLayerIndex + record.numLayers,
         )
@@ -1130,7 +1309,7 @@ function colorGlyphs(font, buffer, glyphs, options) {
     }
     return { clones: [], build: null };
   }
-  const clones = [];
+  const clones: FontGlyph[] = [];
   for (const id of [...needed].sort((a, b) => a - b)) {
     if (id === 0 || selected.has(id)) continue;
     const source = font.glyphs.get(id);
@@ -1149,12 +1328,24 @@ function colorGlyphs(font, buffer, glyphs, options) {
 
 // --- CFF -> glyf -------------------------------------------------
 
-function cubicToQuad(p0, c1, c2, p3, out, depth = 0) {
+interface Point {
+  x: number;
+  y: number;
+}
+
+function cubicToQuad(
+  p0: Point,
+  c1: Point,
+  c2: Point,
+  p3: Point,
+  out: { control: Point; end: Point }[],
+  depth = 0,
+): void {
   const q = {
     x: (3 * (c1.x + c2.x) - p0.x - p3.x) / 4,
     y: (3 * (c1.y + c2.y) - p0.y - p3.y) / 4,
   };
-  const cubicAt = (t) => {
+  const cubicAt = (t: number): Point => {
     const u = 1 - t;
     return {
       x: u ** 3 * p0.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x +
@@ -1163,7 +1354,7 @@ function cubicToQuad(p0, c1, c2, p3, out, depth = 0) {
         t ** 3 * p3.y,
     };
   };
-  const quadAt = (t) => {
+  const quadAt = (t: number): Point => {
     const u = 1 - t;
     return {
       x: u * u * p0.x + 2 * u * t * q.x + t * t * p3.x,
@@ -1180,7 +1371,10 @@ function cubicToQuad(p0, c1, c2, p3, out, depth = 0) {
     out.push({ control: q, end: p3 });
     return;
   }
-  const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  const mid = (a: Point, b: Point): Point => ({
+    x: (a.x + b.x) / 2,
+    y: (a.y + b.y) / 2,
+  });
   const m01 = mid(p0, c1);
   const m12 = mid(c1, c2);
   const m23 = mid(c2, p3);
@@ -1191,11 +1385,19 @@ function cubicToQuad(p0, c1, c2, p3, out, depth = 0) {
   cubicToQuad(m, m123, m23, p3, out, depth + 1);
 }
 
-function glyphContours(glyph) {
-  const contours = [];
-  let contour = null;
-  let current = { x: 0, y: 0 };
-  const point = (x, y, on) => ({ x: Math.round(x), y: Math.round(y), on });
+interface ContourPoint extends Point {
+  on: boolean;
+}
+
+function glyphContours(glyph: FontGlyph): ContourPoint[][] {
+  const contours: ContourPoint[][] = [];
+  let contour: ContourPoint[] | null = null;
+  let current: Point = { x: 0, y: 0 };
+  const point = (x: number, y: number, on: boolean): ContourPoint => ({
+    x: Math.round(x),
+    y: Math.round(y),
+    on,
+  });
   for (const command of glyph.path?.commands ?? []) {
     switch (command.type) {
       case "M":
@@ -1215,7 +1417,7 @@ function glyphContours(glyph) {
         current = { x: command.x, y: command.y };
         break;
       case "C": {
-        const segments = [];
+        const segments: { control: Point; end: Point }[] = [];
         cubicToQuad(
           current,
           { x: command.x1, y: command.y1 },
@@ -1240,21 +1442,28 @@ function glyphContours(glyph) {
   return contours.map((points) => {
     // Drop a closing point that repeats the start.
     while (
-      points.length > 1 && points.at(-1).on &&
-      points.at(-1).x === points[0].x && points.at(-1).y === points[0].y
+      points.length > 1 && points.at(-1)!.on &&
+      points.at(-1)!.x === points[0].x && points.at(-1)!.y === points[0].y
     ) points.pop();
     return points;
   }).filter((points) => points.length > 0);
 }
 
-function encodeGlyph(contours) {
+interface EncodedGlyph {
+  bytes: Uint8Array;
+  points: number;
+  contours?: number;
+  bounds?: [number, number, number, number];
+}
+
+function encodeGlyph(contours: ContourPoint[][]): EncodedGlyph {
   if (contours.length === 0) return { bytes: new Uint8Array(0), points: 0 };
   const points = contours.flat();
   const xs = points.map((p) => p.x);
   const ys = points.map((p) => p.y);
-  const flags = [];
-  const xBytes = [];
-  const yBytes = [];
+  const flags: number[] = [];
+  const xBytes: number[] = [];
+  const yBytes: number[] = [];
   let prevX = 0;
   let prevY = 0;
   for (const p of points) {
@@ -1317,11 +1526,21 @@ function encodeGlyph(contours) {
   };
 }
 
-function cffToGlyf(font, binary, glyphNames) {
+function cffToGlyf(
+  font: FontObject,
+  binary: Uint8Array,
+  glyphNames: (string | number | undefined)[] | undefined,
+): {
+  glyf: Uint8Array;
+  loca: Uint8Array;
+  maxp: Uint8Array;
+  head: Uint8Array;
+  post: Uint8Array;
+} {
   const glyphs = Object.values(font.glyphs.glyphs)
-    .sort((a, b) => a.index - b.index);
+    .sort((a, b) => a.index! - b.index!);
   const encoded = glyphs.map((glyph) => encodeGlyph(glyphContours(glyph)));
-  const align4 = (n) => (n + 3) & ~3;
+  const align4 = (n: number) => (n + 3) & ~3;
   const loca = new Uint8Array((glyphs.length + 1) * 4);
   const locaView = new DataView(loca.buffer);
   let offset = 0;
@@ -1351,7 +1570,7 @@ function cffToGlyf(font, binary, glyphNames) {
   maxpView.setUint16(14, 2, false); // maxZones
   const head = extractTable(binary, "head")?.slice() ?? new Uint8Array(54);
   const headView = new DataView(head.buffer, head.byteOffset, head.byteLength);
-  const bounds = encoded.filter((g) => g.bounds).map((g) => g.bounds);
+  const bounds = encoded.filter((g) => g.bounds).map((g) => g.bounds!);
   if (bounds.length) {
     headView.setInt16(36, Math.min(...bounds.map((b) => b[0])), false);
     headView.setInt16(38, Math.min(...bounds.map((b) => b[1])), false);
@@ -1361,8 +1580,8 @@ function cffToGlyf(font, binary, glyphNames) {
   headView.setInt16(50, 1, false); // indexToLocFormat: long
   // post format 2 keeps glyph names (opentype.js writes
   // format 3; the old svg2ttf route preserved names).
-  const customNames = [];
-  const customIndex = new Map();
+  const customNames: string[] = [];
+  const customIndex = new Map<string, number>();
   const nameIndices = glyphs.map((glyph, i) => {
     const raw = glyphNames?.[i] ?? glyph.name;
     const name = typeof raw === "string" ? raw : "";
@@ -1371,7 +1590,7 @@ function cffToGlyf(font, binary, glyphNames) {
       customIndex.set(name, 258 + customNames.length);
       customNames.push(name);
     }
-    return customIndex.get(name);
+    return customIndex.get(name)!;
   });
   const encoder = new TextEncoder();
   const encodedNames = customNames.map((name) =>
@@ -1396,7 +1615,28 @@ function cffToGlyf(font, binary, glyphNames) {
   return { glyf, loca, maxp, head, post };
 }
 
-export async function convert(fontContent, format, options = {}) {
+export type BinaryFormat = ".ttf" | ".otf" | ".eot" | ".woff" | ".woff2";
+
+export function convert(
+  fontContent: FontContent,
+  format: ".svg",
+  options?: Options,
+): Promise<string>;
+export function convert(
+  fontContent: FontContent,
+  format: BinaryFormat,
+  options?: Options,
+): Promise<Uint8Array>;
+export function convert(
+  fontContent: FontContent,
+  format: string,
+  options?: Options,
+): Promise<string | Uint8Array>;
+export async function convert(
+  fontContent: FontContent,
+  format: string,
+  options: Options = {},
+): Promise<string | Uint8Array> {
   const opts = normalizeOptions(options, format);
   const { font, buffer } = await getFontAndBuffer(fontContent);
   applyVariation(font, opts);
@@ -1407,11 +1647,11 @@ export async function convert(fontContent, format, options = {}) {
     if (!opts.removeLigatures) {
       // Ligature glyphs need their component characters in the
       // SVG font or svg2ttf cannot rebuild the ligature.
-      const glyphs = filterGlyphs(font, opts);
+      const glyphs = filterGlyphs(font, opts) as FontGlyph[];
       const ligatureMap = getLigatureMap(font, "by");
-      const components = new Set();
+      const components = new Set<string>();
       for (const glyph of glyphs) {
-        const ligature = ligatureMap[glyph.index];
+        const ligature = ligatureMap[String(glyph.index)];
         if (ligature) {
           for (const char of ligature.name) components.add(char);
         }
@@ -1429,7 +1669,7 @@ export async function convert(fontContent, format, options = {}) {
         const present = new Set(
           [...svg.matchAll(/<glyph unicode="([^"]*)"/g)].map((m) => m[1]),
         );
-        const lines = extra.split("\n").filter((line) => {
+        const lines = extra.split("\n").filter((line: string) => {
           const match = line.match(/^<glyph unicode="([^"]*)"/);
           return match && !present.has(match[1]);
         });

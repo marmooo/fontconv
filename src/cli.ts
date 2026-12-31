@@ -1,6 +1,7 @@
 import { extname } from "@std/path";
 import { Command } from "commander";
-import { convert } from "./mod.js";
+import { convert } from "./mod.ts";
+import type { Options } from "./types.ts";
 
 const program = new Command();
 program
@@ -42,7 +43,7 @@ program
   .option(
     "--palette <number>",
     "CPAL palette index",
-    (v) => Number(v),
+    (v: string) => Number(v),
   )
   .option(
     "--variation <string>",
@@ -52,7 +53,7 @@ program.parse();
 
 const inPath = program.args[0];
 const outPath = program.args[1];
-const options = program.opts();
+const options = program.opts<Options>();
 
 async function main() {
   const inFormat = extname(inPath);
@@ -62,9 +63,9 @@ async function main() {
   const outFormat = extname(outPath);
   const outFont = await convert(inFont, outFormat, options);
   if (outFormat === ".svg") {
-    Deno.writeTextFileSync(outPath, outFont);
+    Deno.writeTextFileSync(outPath, outFont as string);
   } else {
-    Deno.writeFileSync(outPath, outFont);
+    Deno.writeFileSync(outPath, outFont as Uint8Array);
   }
 }
 

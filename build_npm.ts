@@ -5,11 +5,11 @@ await emptyDir("./npm");
 
 await build({
   entryPoints: [
-    "./mod.js",
+    "./src/mod.ts",
     {
       kind: "bin",
       name: "fontconv",
-      path: "./cli.js",
+      path: "./src/cli.ts",
     },
   ],
   outDir: "./npm",
@@ -43,7 +43,7 @@ await build({
     // they bloat the published package (soundfont pattern).
     Deno.writeTextFileSync(
       "npm/.npmignore",
-      "/esm/fixtures/\n/script/fixtures/\n",
+      "/esm/fixtures/\n/script/fixtures/\n/esm/_dnt.test_shims.*\n/script/_dnt.test_shims.*\n/esm/test.*\n/script/test.*\n",
       { append: true },
     );
   },
