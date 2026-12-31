@@ -83,8 +83,63 @@ export async function getFont(fontContent) {
   }
 }
 
+// ttf2svg 0.3 no longer emits glyph-name; svg2ttf needs it to keep
+// glyph names (and ligature names) in the generated TTF.
+function svgWithGlyphNames(font, svg) {
+  const names = new Map();
+  for (const glyph of Object.values(font.glyphs.glyphs)) {
+    if (glyph.unicode != null && typeof glyph.name === "string" && glyph.name) {
+      names.set(String.fromCodePoint(glyph.unicode), glyph.name);
+    }
+  }
+  const ligatureNames = new Set();
+  for (const ligature of Object.values(getLigatureMap(font, "by"))) {
+    ligatureNames.add(ligature.name);
+    const glyph = font.glyphs.get(ligature.by);
+    names.set(
+      ligature.name,
+      typeof glyph?.name === "string" && glyph.name
+        ? glyph.name
+        : ligature.name,
+    );
+    if (typeof glyph?.name === "string" && glyph.name) {
+      ligatureNames.add(glyph.name);
+    }
+  }
+  const escapeAttr = (value) =>
+    value.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+  return svg.replace(
+    /<glyph unicode="([^"]*)"/g,
+    (match, unicode) => {
+      const decoded = unicode
+        .replaceAll("&quot;", '"')
+        .replaceAll("&amp;", "&")
+        .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)));
+      const name = names.get(decoded);
+      return name
+        ? `<glyph glyph-name="${escapeAttr(name)}" unicode="${unicode}"`
+        : match;
+    },
+  ).replace(
+    // svg2ttf deduplicates glyphs by width + path; a missing
+    // horiz-adv-x (ttf2svg omits it when it equals unitsPerEm)
+    // defeats that and duplicates ligature glyphs.
+    /<glyph ([^>]*?)\/>/g,
+    (match, attrs) => {
+      if (attrs.includes("horiz-adv-x=")) return match;
+      // Only ligature glyphs and their unicode twins: giving every
+      // glyph a width would also merge distinct empty glyphs.
+      const name = attrs.match(/glyph-name="([^"]*)"/)?.[1];
+      const unicode = attrs.match(/unicode="([^"]*)"/)?.[1];
+      return ligatureNames.has(name) || ligatureNames.has(unicode)
+        ? `<glyph ${attrs} horiz-adv-x="${font.unitsPerEm}"/>`
+        : match;
+    },
+  );
+}
+
 async function convertFormat(font, format) {
-  if (format === ".svg") return font2svgFont(font);
+  if (format === ".svg") return svgWithGlyphNames(font, font2svgFont(font));
   const binary = new Uint8Array(font.toArrayBuffer());
 
   // CFF (OTF) outlines cannot be stored in a .ttf file with correct magic bytes.
@@ -93,7 +148,7 @@ async function convertFormat(font, format) {
   // producing a proper glyf-based TTF. All other formats accept CFF as-is since
   // ttf2woff, ttf2eot, and wawoff2 do not inspect the outline type.
   if (format === ".ttf" && isOTF(binary)) {
-    return svg2ttf(font2svgFont(font)).buffer;
+    return svg2ttf(svgWithGlyphNames(font, font2svgFont(font))).buffer;
   }
   switch (format) {
     case ".otf":
@@ -121,6 +176,15 @@ export function getNameMap(font) {
   return map;
 }
 
+// opentype.js 2.0: names are grouped by platform, then field, then language.
+function nameValue(font, field) {
+  for (const platform of Object.values(font.names ?? {})) {
+    const value = platform?.[field];
+    if (value) return value.en ?? Object.values(value)[0];
+  }
+  return undefined;
+}
+
 function createTemporaryFont(font, glyphs) {
   const notdefGlyph = font.glyphs.get(0);
   notdefGlyph.name = ".notdef";
@@ -132,8 +196,8 @@ function createTemporaryFont(font, glyphs) {
   });
 
   const tmpFont = new Font({
-    familyName: font.names.fontFamily.en,
-    styleName: font.names.fontSubfamily.en,
+    familyName: nameValue(font, "fontFamily") ?? "",
+    styleName: nameValue(font, "fontSubfamily") ?? "Regular",
     unitsPerEm: font.unitsPerEm,
     ascender: font.ascender,
     descender: font.descender,
@@ -145,9 +209,19 @@ function createTemporaryFont(font, glyphs) {
 
 function createLigaturesFont(font, glyphs) {
   const ligatureMap = getLigatureMap(font, "by");
+  // SVG fonts duplicate a ligature glyph next to its unicode glyph;
+  // match those by glyph name when the index does not line up.
+  const ligatureByName = {};
+  for (const ligature of Object.values(ligatureMap)) {
+    const target = font.glyphs.get(ligature.by);
+    if (target?.name) ligatureByName[target.name] = ligature;
+  }
+  const ligatureFor = (glyph) =>
+    ligatureMap[glyph.index] ??
+      (glyph.name ? ligatureByName[glyph.name] : undefined);
   const charSet = new Set();
   for (const glyph of glyphs) {
-    const ligature = ligatureMap[glyph.index];
+    const ligature = ligatureFor(glyph);
     if (ligature) {
       Array.from(ligature.name).forEach((char) => {
         charSet.add(char);
@@ -155,7 +229,9 @@ function createLigaturesFont(font, glyphs) {
     }
   }
   glyphs.forEach((glyph) => {
-    const char = String.fromCharCode(glyph.unicode);
+    const char = glyph.unicode == null
+      ? ""
+      : String.fromCodePoint(glyph.unicode);
     if (charSet.has(char)) charSet.delete(char);
   });
 
@@ -171,11 +247,13 @@ function createLigaturesFont(font, glyphs) {
 
   const charMap = {};
   newGlyphs.forEach((glyph, index) => {
-    const char = String.fromCharCode(glyph.unicode);
+    const char = glyph.unicode == null
+      ? ""
+      : String.fromCodePoint(glyph.unicode);
     charMap[char] = index + 1;
   });
   glyphs.forEach((glyph, i) => {
-    const ligature = ligatureMap[glyph.index];
+    const ligature = ligatureFor(glyph);
     if (ligature) {
       const sub = Array.from(ligature.name)
         .map((char) => charMap[char]);

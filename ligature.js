@@ -6,10 +6,12 @@ function* parseCoverageFormat1(subtable, reverseGlyphIndexMap) {
       const coverage1 = reverseGlyphIndexMap[initialIndex];
       const components = ligature.components.map((component) => {
         const codePoint = reverseGlyphIndexMap[component];
-        return String.fromCharCode(codePoint);
+        return codePoint == null ? "" : String.fromCodePoint(Number(codePoint));
       });
       const sub = [initialIndex, ...ligature.components];
-      const name = String.fromCharCode(coverage1) + components.join("");
+      const name =
+        (coverage1 == null ? "" : String.fromCodePoint(Number(coverage1))) +
+        components.join("");
       yield { name, sub, by: ligature.ligGlyph };
     }
   }
@@ -27,10 +29,12 @@ function* parseCoverageFormat2(subtable, reverseGlyphIndexMap) {
     for (const ligature of subtable.ligatureSets[i]) {
       const components = ligature.components.map((component) => {
         const codePoint = reverseGlyphIndexMap[component];
-        return String.fromCharCode(codePoint);
+        return codePoint == null ? "" : String.fromCodePoint(Number(codePoint));
       });
       const coverage = reverseGlyphIndexMap[coverage2[i]];
-      const name = String.fromCharCode(coverage) + components.join("");
+      const name =
+        (coverage == null ? "" : String.fromCodePoint(Number(coverage))) +
+        components.join("");
       const sub = [coverage2[i], ...ligature.components];
       yield { name, sub, by: ligature.ligGlyph };
     }
